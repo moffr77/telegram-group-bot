@@ -36,3 +36,7 @@ SHOW_DIAGNOSTICS = "0"
 [[kv_namespaces]]
 binding = "STATE"
 id = "61c6767af5ae48508594e86509bb86f8"
+
+# Cron: captcha expiry sweep and scheduled announcements (every minute).
+[triggers]
+crons = ["* * * * *"]
