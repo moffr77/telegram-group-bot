@@ -1,5 +1,8 @@
+import { MIME_PNG, PHOTO_FILE_NAME } from "./providers.js";
 // telegram.js
 // Minimal Telegram Bot API client. No dependencies, runs in Cloudflare Workers.
+
+import { localizePayload } from "./localize.js";
 
 const DEFAULT_API_BASE = "https://api.telegram.org";
 
@@ -32,10 +35,13 @@ export function botToken(env) {
 
 export async function api(env, method, payload) {
   const token = botToken(env);
+  // Every outgoing message passes through here, so this is where a chat that
+  // reads Arabic gets Arabic, whichever part of the code wrote the line.
+  const body = await localizePayload(env, method, payload);
   const res = await fetch(`${apiBase(env)}/bot${token}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload || {}),
+    body: JSON.stringify(body || {}),
   });
   const raw = await res.text();
   let data = null;
@@ -289,6 +295,40 @@ export async function newestProfilePhoto(env, userId) {
   } catch {
     return null;
   }
+}
+
+// Download a file the user sent us (a photo to read, a PDF to search) as bytes.
+export async function downloadFile(env, fileId) {
+  const info = await getFile(env, fileId);
+  if (!info || !info.file_path) return null;
+  const token = botToken(env);
+  const res = await fetch(`https://api.telegram.org/file/bot${token}/${info.file_path}`);
+  if (!res.ok) return null;
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+// Post an image we made ourselves: a multipart upload, because Telegram takes
+// bytes here and a data: URI is not a photo.
+export async function sendPhotoBytes(env, chatId, bytes, { caption, mimeType = MIME_PNG, replyTo, fileName = PHOTO_FILE_NAME } = {}) {
+  const token = botToken(env);
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("photo", new Blob([bytes], { type: mimeType }), fileName);
+  if (caption) {
+    form.append("caption", String(caption).slice(0, 1024));
+    form.append("parse_mode", "HTML");
+  }
+  if (replyTo) form.append("reply_parameters", JSON.stringify({ message_id: replyTo, allow_sending_without_reply: true }));
+  const res = await fetch(`${apiBase(env)}/bot${token}/sendPhoto`, { method: "POST", body: form });
+  const raw = await res.text();
+  let data = null;
+  try {
+    data = raw ? JSON.parse(raw) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok || !data || data.ok === false) throw new TelegramError("sendPhoto", res.status, raw.slice(0, 400));
+  return data.result;
 }
 
 export async function sendPhoto(env, chatId, photo, { caption, parseMode = "HTML", replyTo, replyMarkup } = {}) {

@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS = {
   rep: { enabled: true },
   captcha: { enabled: false, timeoutSeconds: 120, offByDefault: false },
   log: { enabled: true },
+  lang: "en",
 };
 
 function hasKv(env) {
@@ -84,6 +85,11 @@ async function kvPut(env, key, value, ttlSeconds) {
 }
 
 function mergeSection(base, patch) {
+  // A plain value (the chat language, for one) is stored as it is; spreading a
+  // string would turn "ar" into {0:"a",1:"r"}.
+  if (base === null || typeof base !== "object" || Array.isArray(base)) {
+    return patch === undefined ? base : patch;
+  }
   const out = { ...base };
   for (const [k, v] of Object.entries(patch || {})) {
     out[k] = v;
@@ -214,12 +220,10 @@ export async function clearLog(env, chatId) {
 
 export async function markOnce(env, id, ttlSeconds = 600) {
   const key = `seen:${id}`;
-  if (hasKv(env)) {
-    const existing = await env.STATE.get(key);
-    if (existing) return false;
-    await env.STATE.put(key, "1", { expirationTtl: ttlSeconds });
-    return true;
-  }
+  // Memory only, on purpose. A KV write per update costs 1,000 writes a day,
+  // which is one busy morning in a real group; a duplicate update that lands
+  // on a different isolate may be handled twice, and a rare double reply is a
+  // far smaller problem than a bot that stops answering at 1,000 messages.
   const now = Date.now();
   for (const [oldKey, at] of seenMemory) {
     if (now - at > ttlSeconds * 1000) seenMemory.delete(oldKey);

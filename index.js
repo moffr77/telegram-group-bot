@@ -10,7 +10,7 @@
 // two are the model chain; keyless routes take over if they are missing).
 
 import * as tg from "./telegram.js";
-import { AllProvidersFailed, describeAttempts, runChat, transcribeAudio, synthesize, ttsAvailable } from "./providers.js";
+import { AllProvidersFailed, CHAIN, EDGE_VOICES, configuredProviders, describeAttempts, edgeSynthesize, providerReport, runChat, transcribeAudio, synthesize, ttsAvailable } from "./providers.js";
 import {
   DEFAULT_SETTINGS,
   addStrike,
@@ -35,9 +35,34 @@ import {
   mention,
   noteMessageForFlood,
 } from "./moderation.js";
-import { ask, makeQuiz, summarize, translate } from "./ai.js";
+import { ask, makeCreative, makeJoke, makeQuiz, summarize, translate } from "./ai.js";
+import { LANGS, aiLanguageLine, isLang, langKeyboard, langMeta, langName, langOf, t } from "./i18n.js";
+import { scrambleWords } from "./i18n-content.js";
+import { quizQuestions, wyrPairs } from "./i18n-games.js";
+import { invalidateChatLang } from "./localize.js";
+import { TOOL_WORDS, runTool } from "./toolkit.js";
+import { handleI18nGen } from "./i18n-gen.js";
+import { cacheBegin, cacheStats, cacheTable, cached } from "./cache.js";
+import { TOOL2_WORDS, runTool2 } from "./toolkit-media.js";
+import { TOOL3_WORDS, runTool3 } from "./toolkit-ai.js";
+import { BOT_UA, DIAG_MODELS, DIAG_PROMPT, DIAG_PROMPT_FULL, MIME_JPEG } from "./providers.js";
+import { FLAGS, LOGOS, g, mathProblem, maskWord, pick, words } from "./games2.js";
+import { dmsToDeg, pdfToText, readExif } from "./extract.js";
+import { PDF_ANSWER_PROMPT } from "./prompts.js";
+import { tt } from "./i18n-tools.js";
 import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
 import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
+
+// Writing helpers: one prompt per command, answered in the chat language.
+const TEXT_TASKS = {
+  summarize: "Summarize the text below in three to six short bullet points. Keep the language of the text.",
+  rewrite: "Rewrite the text below so it reads clearly and naturally. Keep the meaning and give only the rewritten text.",
+  grammar: "Fix the spelling and grammar of the text below. Give only the corrected text.",
+  caption: "Write three short social media captions for the topic below, one line each, with fitting emoji.",
+  hashtags: "Give ten relevant hashtags for the topic below on one line, separated by spaces.",
+  email: "Write a clear, polite email from the request below. Put the subject line first.",
+  prompt: "Improve the AI prompt below so it gets a sharper result. Give only the improved prompt.",
+};
 
 const HELP_TEXT = [
   "<b>Astraea</b>",
@@ -45,34 +70,48 @@ const HELP_TEXT = [
   "Moderation: ban · unban · kick · mute 1h reason · unmute · mutes · bans · warn <id> reason · warns · resetwarns · warn expiry 7 · purge user 10 (reply) · promote <id> [title] · demote <id> · reply <msg id> text",
   "Group: settings · welcome · setwelcome · antilink · antispam · anticaps · antiforward · servicemsgs · captcha · slowmode · lock · unlock · setrules · rulesgate",
   "AI and feeds: ask · translate · summary · ai on/off · aimod on/off · digest on/off · feed add @handle · feed broadcast on/off",
+  "Writing (reply to a message or type the text after the command): summarize · rewrite · grammar · caption <topic> · hashtags <topic> · email <what you need> · prompt <your prompt>",
+  "Tools: json · base64 [decode] <text> · pass 20 · color #ff8800 · calc 2^10+1 · convert 10 km mi · convert 100 usd egp · timezone Cairo · qr <text> · define <word> · synonym <word> · wiki <topic> · fact · quote · ip 8.8.8.8 · rdap example.com · ping · status",
+  "Focus: todo · todo add buy milk · todo done 1 · todo del 2 · timer 10m · pomodoro",
+  "Info: news [topic] · stock AAPL · recipe chicken · lyrics Artist - Title · steam · quake · holiday EG · sun Cairo, Egypt · distance Cairo, Egypt to Alexandria, Egypt · map Eiffel Tower · arxiv attention · periodic Fe · ebook pride and prejudice · github telegram bot · graph x^2-3x",
   "Voice: tts on/off · tts auto on/off · tts voice cora · say <text> · voice reply on/off · voice every 09:00 <text>",
+  "Games: flag · logo · mathduel · hangman · wordchain",
+  "Files: pdf_chat (reply to a PDF) · exif (reply to a photo) · burn (text that deletes itself) · fake_id · tempmail check",
   "Extras: filter add trigger | reply · role add 5 Regular · note save name | text · raid threshold 20 · dashboard · settings export",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
 
-const START_TEXT = [
-  "<b>Astraea</b>",
-  "I keep the group tidy and answer when you need me.",
-  "Pick a button, or just say my name.",
-].join("\n");
+// Every line a person reads comes from i18n.js, in the chat's own language.
+function startText(lang) {
+  return ["<b>Astraea</b>", t(lang, "start.tagline"), t(lang, "start.pick")].join("\n");
+}
 
-const MENU_KEYBOARD = [
-  [
-    { text: "Settings", callback_data: "menu:settings" },
-    { text: "Moderation", callback_data: "menu:moderation" },
-  ],
-  [
-    { text: "AI", callback_data: "menu:ai" },
-    { text: "Games", callback_data: "menu:games" },
-  ],
-  [
-    { text: "Help", callback_data: "menu:help" },
-    { text: "Close", callback_data: "menu:close" },
-  ],
-];
+async function chatLang(env, chatId) {
+  const settings = await getSettings(env, chatId).catch(() => null);
+  return langOf(settings);
+}
+
+function mainKeyboard(lang) {
+  return [
+    [
+      { text: `⚙️ ${t(lang, "btn.settings")}`, callback_data: "menu:settings" },
+      { text: `🛡 ${t(lang, "btn.moderation")}`, callback_data: "menu:moderation" },
+    ],
+    [
+      { text: `🤖 ${t(lang, "btn.ai")}`, callback_data: "menu:ai" },
+      { text: `🎮 ${t(lang, "btn.games")}`, callback_data: "menu:games" },
+    ],
+    [
+      { text: `❓ ${t(lang, "btn.help")}`, callback_data: "menu:help" },
+      { text: `✖️ ${t(lang, "btn.close")}`, callback_data: "menu:close" },
+    ],
+    [{ text: `🌍 ${t(lang, "lang.choose")}`, callback_data: "lang:pick" }],
+  ];
+}
 
 function menuText(view, settings) {
+  const lang = langOf(settings);
   if (view === "settings") return settingsText(settings);
   if (view === "moderation") {
     return [
@@ -110,27 +149,16 @@ function menuText(view, settings) {
     const rulesText = settings.rules && settings.rules.text;
     return rulesText ? `<b>Group rules</b>\n${escapeHtml(rulesText)}` : "No rules set yet. Admins: use setrules followed by the rules.";
   }
-  if (view === "stats") return "Stats are posted in the group. Send stats in the group to see them.";
-  if (view === "games") {
-    return [
-      "<b>Games</b>",
-      "",
-      "quiz - post a question from the admin bank",
-      "quiz ai - an AI-generated general-knowledge question (marked as AI)",
-      "quiz add question | correct | wrong | wrong - add to the bank",
-      "quiz daily 09:00 - one quiz a day (UTC), quiz daily off",
-      "points or leaderboard - top 10 and your rank",
-      "game - a word round with streaks (admins), game stop",
-      "challenge set Title | days - weekly challenge (admins), challenge end",
-      "points reset weekly on|off - Monday reset (admins)",
-      "",
-      "Religious questions are never generated: they come only from the admin bank, word for word.",
-    ].join("\n");
+  if (view === "stats") return "Group numbers, one tap away.";
+  if (view === "help") {
+    return `${HELP_TEXT}\n\nAdmins: quiz add question | correct | wrong | wrong fills the question bank.`;
   }
-  return START_TEXT;
+  if (view === "games") return `🎮 ${t(lang, "menu.games_title")}`;
+  return startText(lang);
 }
 
-function menuKeyboard(view, settings) {
+function menuKeyboard(view, settings, admin = true) {
+  const lang = langOf(settings);
   if (view === "settings") {
     return [
       [
@@ -141,7 +169,7 @@ function menuKeyboard(view, settings) {
         { text: `${settings.antispam.enabled ? "✅" : "❌"} Anti-spam`, callback_data: "set:antispam" },
         { text: `${settings.ai.enabled ? "✅" : "❌"} AI`, callback_data: "set:ai" },
       ],
-      [{ text: "Back", callback_data: "menu:home" }],
+      [{ text: `↩️ ${t(lang, "btn.back")}`, callback_data: "menu:home" }],
     ];
   }
   if (view === "moderation") {
@@ -150,16 +178,39 @@ function menuKeyboard(view, settings) {
         { text: `${settings.antilink.enabled ? "✅" : "❌"} Anti-link`, callback_data: "set:antilink" },
         { text: `${settings.antispam.enabled ? "✅" : "❌"} Anti-spam`, callback_data: "set:antispam" },
       ],
-      [{ text: "Back", callback_data: "menu:home" }],
+      [{ text: `↩️ ${t(lang, "btn.back")}`, callback_data: "menu:home" }],
     ];
   }
   if (view === "ai") {
     return [
       [{ text: `${settings.ai.enabled ? "✅" : "❌"} AI replies`, callback_data: "set:ai" }],
-      [{ text: "Back", callback_data: "menu:home" }],
+      [{ text: `↩️ ${t(lang, "btn.back")}`, callback_data: "menu:home" }],
     ];
   }
-  return MENU_KEYBOARD;
+  if (view === "games") {
+    return gamesKeyboard(lang);
+  }
+  if (view === "stats") {
+    return [
+      [{ text: "Post stats", callback_data: "st:post" }],
+      [{ text: `↩️ ${t(lang, "btn.back")}`, callback_data: "menu:home" }],
+    ];
+  }
+  if (view === "help") {
+    return [[{ text: `↩️ ${t(lang, "btn.back")}`, callback_data: "menu:home" }]];
+  }
+  return admin ? mainKeyboard(lang) : memberMenuKeyboard(lang);
+}
+
+function memberMenuKeyboard(lang = "en") {
+  return [
+    [{ text: `🎮 ${t(lang, "btn.games")}`, callback_data: "menu:games" }],
+    [
+      { text: t(lang, "btn.help"), callback_data: "menu:help" },
+      { text: t(lang, "btn.close"), callback_data: "menu:close" },
+    ],
+    [{ text: `🌍 ${t(lang, "lang.choose")}`, callback_data: "lang:pick" }],
+  ];
 }
 
 
@@ -184,6 +235,7 @@ function json(obj, status = 200) {
 
 export default {
   async fetch(request, env, ctx) {
+    ctxRef = ctx || null;
     const url = new URL(request.url);
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
@@ -231,7 +283,18 @@ export default {
       }
       try {
         const speaker = url.searchParams.get("speaker") || undefined;
-        const audio = await synthesize(env, { text, speaker, format: url.searchParams.get("format") === "voice" ? "voice" : "audio" });
+        const engine = url.searchParams.get("engine") || "";
+        const wantedLang = url.searchParams.get("lang") || "en";
+        const wantedVoice = url.searchParams.get("voice") || EDGE_VOICES[wantedLang] || EDGE_VOICES.en;
+        const audio =
+          engine === "edge"
+            ? await edgeSynthesize({ text, voice: wantedVoice })
+            : await synthesize(env, {
+                text,
+                speaker,
+                lang: wantedLang,
+                format: url.searchParams.get("format") === "voice" ? "voice" : "audio",
+              });
         if (url.searchParams.get("download") === "1") {
           return new Response(audio.bytes, { headers: { "content-type": audio.mimeType, "x-tts-model": audio.model } });
         }
@@ -276,9 +339,164 @@ export default {
           }
         }
       } catch (err) {
-        out.error = String((err && err.message) || err).slice(0, 200);
+        out.error = String((err && err.message) || err).slice(0, 900);
       }
       return new Response(JSON.stringify(out, null, 2), { headers: { "content-type": "application/json" } });
+    }
+
+    if (request.method === "POST" && url.pathname === "/i18n-gen") return handleI18nGen(request, env);
+
+    if (request.method === "GET" && url.pathname === "/diag") {
+      // Owner-only: what the AI chain looks like right now, which rung has
+      // answered, and what the cache is doing. Counters are per isolate, so a
+      // fresh isolate shows zeros; the durable record is the ai.answered log.
+      const key = request.headers.get("x-tts-key") || url.searchParams.get("key");
+      if (!env.TTS_CHECK_KEY || key !== env.TTS_CHECK_KEY) return html("not found", 404);
+      if (url.searchParams.get("pdf")) {
+        const target = String(url.searchParams.get("pdf"));
+        try {
+          const res = await fetch(target);
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          const text = await pdfToText(bytes);
+          return new Response(JSON.stringify({ status: res.status, bytes: bytes.length, chars: text.length, head: text.slice(0, 300) }, null, 2), { headers: { "content-type": "application/json" } });
+        } catch (err) {
+          return new Response(JSON.stringify({ error: String((err && err.message) || err).slice(0, 200) }), { headers: { "content-type": "application/json" } });
+        }
+      }
+      if (url.searchParams.get("tmp") === "1") {
+        const UA = BOT_UA;
+        const out = {};
+        try {
+          const res = await fetch("https://api.guerrillamail.com/ajax.php?f=get_email_address&lang=en", { headers: { accept: "application/json", "user-agent": UA } });
+          out.guerrilla = { status: res.status, body: (await res.text()).slice(0, 200) };
+        } catch (err) {
+          out.guerrilla = { error: String((err && err.message) || err).slice(0, 200) };
+        }
+        return new Response(JSON.stringify(out, null, 2), { headers: { "content-type": "application/json" } });
+      }
+      if (url.searchParams.get("ai") === "3") {
+        const ai3 = await import("./toolkit-ai.js");
+        const { runTool3 } = ai3;
+        const out = await runTool3("imagine", DIAG_PROMPT_FULL, { lang: "en", env, chatId: 1 }).catch((err) => ({ error: String((err && err.message) || err) }));
+        return new Response(JSON.stringify({ ok: !!out, keys: Object.keys(out || {}), bytes: out && out.photoBytes ? out.photoBytes.length : 0, text: out && out.text, error: out && out.error, drawError: ai3.lastDrawError }, null, 2), { headers: { "content-type": "application/json" } });
+      }
+      if (url.searchParams.get("ai") === "2") {
+        const probe = {};
+        try {
+          const res = await fetch("https://image.pollinations.ai/prompt/a%20red%20apple?width=512&height=512&nologo=true&seed=7", { headers: { "user-agent": "Mozilla/5.0 (compatible; AstraeaBot/1.0)" } });
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          probe.pollinations = { status: res.status, type: res.headers.get("content-type"), size: bytes.length, head: Array.from(bytes.slice(0, 4)) };
+        } catch (err) {
+          probe.pollinations = { error: String((err && err.message) || err).slice(0, 200) };
+        }
+        return new Response(JSON.stringify(probe, null, 2), { headers: { "content-type": "application/json" } });
+      }
+      if (url.searchParams.get("ai") === "1") {
+        // Owner-only probe: what the Workers AI binding actually answers.
+        const probe = {};
+        for (const model of DIAG_MODELS) {
+          try {
+            const out = await env.AI.run(model, { prompt: DIAG_PROMPT, steps: 4 });
+            probe[model] = { ok: true, keys: Object.keys(out || {}), type: typeof (out && out.image) };
+          } catch (err) {
+            probe[model] = { ok: false, error: String((err && err.message) || err).slice(0, 300) };
+          }
+        }
+        return new Response(JSON.stringify(probe, null, 2), { headers: { "content-type": "application/json" } });
+      }
+      const body = {
+        chain: CHAIN,
+        configured: typeof configuredProviders === "function" ? configuredProviders(env) : null,
+        answered: providerReport(),
+        cache: cacheStats(),
+        cachePolicy: cacheTable(),
+      };
+      return new Response(JSON.stringify(body, null, 2), { headers: { "content-type": "application/json" } });
+    }
+
+    if (request.method === "GET" && url.pathname === "/sim") {
+      // Owner-only: run one command through the real handlers and report what
+      // Telegram answered. Used to check the deployed bot without a second phone.
+      const key = request.headers.get("x-tts-key") || url.searchParams.get("key");
+      if (!env.TTS_CHECK_KEY || key !== env.TTS_CHECK_KEY) return html("not found", 404);
+      let chatId = url.searchParams.get("chat") || "last";
+      if (chatId === "last") {
+        const known = await kvList(env, "chat:");
+        chatId = known.length ? known[known.length - 1].slice("chat:".length) : "";
+      }
+      const text = String(url.searchParams.get("cmd") || "quiz").slice(0, 200);
+      const callbackData = url.searchParams.get("cb") ? String(url.searchParams.get("cb")).slice(0, 64) : "";
+      const dry = url.searchParams.get("dry") === "1";
+      const from = String(url.searchParams.get("as") || chatId);
+      const isGroupChat = String(chatId).startsWith("-");
+      const messageId = Number(url.searchParams.get("mid")) || Math.floor(Math.random() * 1000000);
+      const chat = { id: Number(chatId) || chatId, type: isGroupChat ? "supergroup" : "private", title: "Sim" };
+      const sender = { id: Number(from) || from, is_bot: false, first_name: "Owner" };
+      const update = callbackData
+        ? {
+            update_id: Math.floor(Math.random() * 1000000000),
+            callback_query: {
+              id: "sim-callback",
+              from: sender,
+              data: callbackData,
+              message: { message_id: messageId, date: Math.floor(Date.now() / 1000), chat, text: "" },
+            },
+          }
+        : {
+            update_id: Math.floor(Math.random() * 1000000000),
+            message: {
+              message_id: messageId,
+              date: Math.floor(Date.now() / 1000),
+              chat,
+              from: sender,
+              text,
+            },
+          };
+      // dry=1 keeps the answer out of the real chat: outgoing Telegram calls are
+      // recorded and answered locally, so the deployed bot can be inspected
+      // without pinging anyone.
+      const captured = [];
+      const liveFetch = globalThis.fetch;
+      if (dry) {
+        globalThis.fetch = async (input, init) => {
+          const target = typeof input === "string" ? input : input.url;
+          const method = String(target).split("/").pop();
+          let payload = {};
+          try {
+            payload = JSON.parse((init && init.body) || "{}");
+          } catch {
+            payload = {};
+          }
+          if (/^(sendMessage|editMessageText|sendPhoto|sendVoice|sendAudio|answerCallbackQuery)$/.test(method)) {
+            captured.push({
+              method,
+              text: payload.text || payload.caption || "",
+              toast: method === "answerCallbackQuery" ? payload.text || "" : undefined,
+              buttons: payload.reply_markup ? payload.reply_markup.inline_keyboard : null,
+            });
+            const result = method === "answerCallbackQuery" ? true : { message_id: captured.length, chat: { id: payload.chat_id }, date: 0 };
+            return new Response(JSON.stringify({ ok: true, result }), { headers: { "content-type": "application/json" } });
+          }
+          return liveFetch(input, init);
+        };
+      }
+      try {
+        await handleUpdate(update, env);
+        return new Response(JSON.stringify({ ok: true, chat: chatId, cmd: callbackData ? `cb:${callbackData}` : text, messages: captured }, null, 2), {
+          headers: { "content-type": "application/json" },
+        });
+      } catch (err) {
+        return new Response(
+          JSON.stringify(
+            { ok: false, chat: chatId, cmd: callbackData ? `cb:${callbackData}` : text, error: String((err && (err.body || err.message)) || err).slice(0, 300) },
+            null,
+            2
+          ),
+          { headers: { "content-type": "application/json" } }
+        );
+      } finally {
+        if (dry) globalThis.fetch = liveFetch;
+      }
     }
 
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
@@ -304,6 +522,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    ctxRef = ctx || null;
     ctx.waitUntil(
       (async () => {
         await runCaptchaSweep(env).catch(() => {});
@@ -321,6 +540,8 @@ export default {
     );
   },
 };
+
+let ctxRef = null;
 
 async function handleUpdate(update, env) {
   if (!update) return;
@@ -408,12 +629,16 @@ async function handleMessage(message, env) {
     return onCommand(message, env, text);
   }
 
+  // A short plain message while a game is running is a move, not a question.
+  if (text && from.id && !from.is_bot && (await games2Live(message, env, text))) return;
+
   if (isGroup) {
     const violated = await moderate(message, env);
     if (violated) return;
   }
 
-  if (isGroup && text && !text.startsWith("/")) {
+  if (text && !text.startsWith("/")) {
+    if (await checkGuessNumber(env, chatId, message).catch(() => false)) return;
     const solved = await checkGuess(env, chatId, message, text).catch(() => false);
     if (solved) return;
   }
@@ -500,16 +725,16 @@ async function onJoin(message, env) {
         /* captcha needs restrict rights; skip quietly when missing */
       }
     }
+    const lang = langOf(settings);
     const who = `<a href="tg://user?id=${member.id}">${escapeHtml(displayName(member))}</a>`;
     const captchaOn = Boolean(settings.captcha && settings.captcha.enabled);
     const gate = Boolean(settings.rules && settings.rules.gate && settings.rules.text);
     const bits = [];
     if (member.username) bits.push(`@${escapeHtml(member.username)}`);
-    bits.push(`id <code>${member.id}</code>`);
-    if (count) bits.push(`member ${count}`);
-    const lines = [`<b>Welcome, ${who}</b>`, bits.join(" · ")];
+    bits.push(t(lang, "welcome.meta", { id: `<code>${member.id}</code>`, count: count || "?" }));
+    const lines = [t(lang, "welcome.line", { mention: who }), bits.join(" · ")];
     if (gate) lines.push(`<b>Rules:</b> ${escapeHtml(settings.rules.text).slice(0, 300)}`);
-    if (captchaOn) lines.push("Tap to join within 2 minutes.");
+    if (captchaOn) lines.push(t(lang, "welcome.tap"));
     const text = lines.join("\n");
     const replyMarkup = captchaOn
       ? { inline_keyboard: [[{ text: gate ? "I have read the rules" : "Tap to join", callback_data: `cap:${member.id}` }]] }
@@ -652,7 +877,7 @@ async function safeAI(env, chatId, call) {
     if (err instanceof AllProvidersFailed) {
       const diag = env.SHOW_DIAGNOSTICS === "1" ? `\n\n${describeAttempts(err.attempts)}` : "";
       await tg
-        .sendMessage(env, chatId, `My brain is in the shop for a minute. Try again shortly.${diag}`)
+        .sendMessage(env, chatId, `${t(await chatLang(env, chatId), "err.ai")}${diag}`)
         .catch(() => {});
       return null;
     }
@@ -689,7 +914,7 @@ async function maybeAnswerMention(message, env, text) {
   const question = (handle ? text.replace(new RegExp(handle, "gi"), "") : text).trim() || "Say hi and tell me what you need.";
   const entries = await readLog(env, message.chat.id, 10);
   const result = await safeAI(env, chatId, () =>
-    ask(env, { question, entries, preferred: settings.ai.provider })
+    ask(env, { question, entries, preferred: settings.ai.provider, lang: langOf(settings) })
   );
 
   if (result) {
@@ -713,24 +938,38 @@ const NAKED_WORDS = new Set([
   "daily", "balance", "wallet", "top", "ttt", "rps", "trivia", "truth", "dare", "meme",
   "joke", "userinfo", "whois", "serverinfo", "groupinfo", "resetbal", "work",
   "notes", "transcribe", "summary", "mutes", "bans", "dashboard",
+  "coin", "flip", "ball", "wyr", "guess", "scramble", "lang", "language",
 ]);
 const OPTIONAL_WORDS = new Set([
   "ship", "pay", "weather", "crypto", "shorten", "short", "give", "shop", "buy",
   "feed", "anticaps", "raid", "digest", "voice", "aimod",
   "afk", "notify", "tts", "antiforward", "servicemsgs", "rulesgate", "settings", "captcha",
+  "dice",
+  // Tools and writing helpers. Bare words work like every other command; the
+  // slash form always works.
+  "json", "base64", "pass", "color", "calc", "convert", "timezone", "qr",
+  "define", "synonym", "wiki", "fact", "quote", "ip", "rdap", "ping", "status",
+  "todo", "timer", "pomodoro",
+  "summarize", "rewrite", "grammar", "caption", "hashtags",
+  "news", "stock", "recipe", "lyrics", "podcast", "anime", "steam", "nasa", "quake",
+  "holiday", "sun", "distance", "map", "arxiv", "periodic", "ebook", "github", "graph",
+  "imagine", "vision", "ocr",
+  "flag", "logo", "mathduel", "hangman", "wordchain",
+  "pdf_chat", "exif", "burn", "fake_id", "tempmail",
 ]);
 const FREETEXT_WORDS = new Set([
   "clear", "slowmode", "logs", "poll", "suggest", "remind",
   "ask", "translate", "setwelcome", "setrules", "allow", "unallow", "addword", "delword",
   "setflood", "setlimits", "model", "summary", "schedule",
   "filter", "role", "note", "say", "purge", "reply",
+  "encrypt", "decrypt", "unshort", "imagine",
 ]);
 
 function parseCommand(text) {
   const slash = text.match(/^\/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?(?:\s+([\s\S]*))?$/);
   if (slash) return { name: slash[1].toLowerCase(), target: slash[2] || null, args: (slash[3] || "").trim() };
 
-  const bare = text.match(/^([A-Za-z]{2,})(?:\s+([\s\S]*))?$/);
+  const bare = text.match(/^([A-Za-z][A-Za-z0-9_]{1,})(?:\s+([\s\S]*))?$/);
   if (!bare) return null;
   const word = bare[1].toLowerCase();
   const args = (bare[2] || "").trim();
@@ -819,6 +1058,13 @@ async function requireAdmin(message, env) {
 
 function replyParams(message) {
   return { reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
+}
+
+// sendMessage returns one result per chunk, so anything that hangs buttons or
+// state off a sent message needs the first id, not the array.
+function firstMessageId(sent) {
+  if (Array.isArray(sent)) return sent[0] && sent[0].message_id ? sent[0].message_id : 0;
+  return sent && sent.message_id ? sent.message_id : 0;
 }
 
 // --- small KV helper for the extra features ----------------------------------
@@ -957,7 +1203,7 @@ function tttKeyboard(board) {
     for (let c = 0; c < 3; c += 1) {
       const i = r * 3 + c;
       const mark = board[i] || " ";
-      row.push({ text: mark === " " ? "\u00b7" : mark, callback_data: `ttt:${i}` });
+      row.push({ text: mark === " " ? "·" : mark, callback_data: `ttt:${i}` });
     }
     rows.push(row);
   }
@@ -1001,7 +1247,7 @@ async function tttCommand(message, env, chatId) {
     `<b>Tic tac toe</b>\nX: ${escapeHtml(game.xName)}\nO: ${escapeHtml(game.oName)}\n${escapeHtml(game.xName)} starts.`,
     { parse_mode: "HTML", reply_markup: tttKeyboard(game.board), ...replyParams(message) }
   );
-  game.msg = sent && sent.message_id ? sent.message_id : 0;
+  game.msg = firstMessageId(sent);
   await storePut(env, `ttg:${chatId}`, game, 900);
 }
 
@@ -1101,6 +1347,29 @@ const JOKES = [
   "My code does not have bugs, it has randomly generated features.",
   "Why was the JavaScript developer sad? Because they did not know how to null their feelings.",
   "A SQL query walks into a bar, walks up to two tables and asks: may I join you?",
+  "I would tell you a UDP joke, but you might not get it.",
+  "There is no place like 127.0.0.1.",
+  "I changed my password to incorrect. Now the computer tells me my password is incorrect.",
+  "Why do Java developers wear glasses? Because they do not C sharp.",
+  "A byte walks into a bar looking down. The bartender asks what is wrong. Parity bit, it says.",
+  "I asked the trainer if he could teach me the splits. He asked how flexible I am. I said I can do Tuesdays.",
+  "I only know 25 letters of the alphabet. I do not know y.",
+  "Why did the coffee file a police report? It got mugged.",
+  "I used to hate facial hair, then it grew on me.",
+  "The elevator is out of order today. Sorry, I cannot take you up on that.",
+  "My wifi is like my mood: usually fine, then gone for no reason.",
+  "I told my plants a joke. They did not laugh. Tough crowd, very rooted.",
+  "Why did the scarecrow win an award? He was outstanding in his field.",
+  "I am reading a book about anti-gravity. Impossible to put down.",
+  "What do you call a fake noodle? An impasta.",
+  "I would give you a joke about construction, but I am still working on it.",
+  "Why did the math book look sad? Too many problems.",
+  "My phone autocorrected a message to my boss. Now I have a new job.",
+  "Why do bees stay in their hives in winter? Swarm.",
+  "I asked the mirror who is the funniest person here. The mirror cracked up.",
+  "The past, the present and the future walk into a bar. It was tense.",
+  "Never trust an atom. They make up everything.",
+  "I have a joke about time travel, but you did not like it.",
 ];
 
 const MEMES = [
@@ -1141,8 +1410,8 @@ async function memeCommand(message, env, chatId) {
 }
 
 async function jokeCommand(message, env, chatId) {
-  await tg.sendMessage(env, chatId, escapeHtml(pickFrom(JOKES)), {
-    reply_markup: { inline_keyboard: [[{ text: "Another joke", callback_data: "jk:joke" }]] },
+  await tg.sendMessage(env, chatId, `😂 ${escapeHtml(pickFrom(JOKES))}`, {
+    reply_markup: { inline_keyboard: [[{ text: "Another joke", callback_data: "jk:joke" }, { text: "🤖 AI joke", callback_data: "gm:aijoke" }]] },
     ...replyParams(message),
   });
 }
@@ -1202,16 +1471,22 @@ async function weatherCommand(message, env, chatId, city) {
     return;
   }
   try {
-    const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`);
-    const geo = await geoRes.json();
+    cacheBegin(env);
+    const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`;
+    const geo = await cached(geoUrl, async () => {
+      const geoRes = await fetch(geoUrl);
+      return geoRes.json();
+    });
     const place = geo && Array.isArray(geo.results) ? geo.results[0] : null;
     if (!place) {
       await tg.sendMessage(env, chatId, `I could not find a place called ${city}.`, replyParams(message));
       return;
     }
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&timezone=auto`;
-    const res = await fetch(url);
-    const data = await res.json();
+    const data = await cached(url, async () => {
+      const res = await fetch(url);
+      return res.json();
+    });
     const cur = data && data.current ? data.current : null;
     if (!cur) {
       await tg.sendMessage(env, chatId, "The weather service did not answer. Try again in a minute.", replyParams(message));
@@ -1336,7 +1611,7 @@ async function ecoReset(env, chatId, targetId) {
 
 async function giveCommand(message, env, chatId, args) {
   if (!(await requireAdmin(message, env))) {
-    await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+    await tg.sendMessage(env, chatId, t(await chatLang(env, chatId), "err.admins"), replyParams(message));
     return;
   }
   const target = message.reply_to_message && message.reply_to_message.from;
@@ -1355,7 +1630,7 @@ async function giveCommand(message, env, chatId, args) {
 
 async function resetBalCommand(message, env, chatId) {
   if (!(await requireAdmin(message, env))) {
-    await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+    await tg.sendMessage(env, chatId, t(await chatLang(env, chatId), "err.admins"), replyParams(message));
     return;
   }
   const target = message.reply_to_message && message.reply_to_message.from;
@@ -1914,7 +2189,7 @@ async function runDigests(env) {
     }
     let text = "";
     try {
-      const out = await summarize(env, { entries, preferred: settings.ai.provider });
+      const out = await summarize(env, { entries, preferred: settings.ai.provider, lang: langOf(settings) });
       text = out.text;
     } catch {
       text = "";
@@ -2567,7 +2842,7 @@ async function handleVoiceNote(message, env, isGroup) {
   let answer = "";
   try {
     const entries = await readLog(env, chatId, 10);
-    const result = await ask(env, { question: transcript, entries, preferred: settings.ai.provider });
+    const result = await ask(env, { question: transcript, entries, preferred: settings.ai.provider, lang: langOf(settings) });
     answer = String((result && result.text) || "").trim();
   } catch {
     answer = "";
@@ -2577,9 +2852,9 @@ async function handleVoiceNote(message, env, isGroup) {
     return true;
   }
   await tg.sendMessage(env, chatId, answer.slice(0, 3500), replyParams(message)).catch(() => {});
-  if (ttsAvailable(env)) {
+  if (ttsAvailable(env) || langOf(settings) !== "en") {
     const script = await spokenAnswer(env, answer);
-    await sendTts(env, chatId, script, { replyTo: message.message_id, speaker: settings.tts.voice }).catch(() => {});
+    await sendTts(env, chatId, script, { replyTo: message.message_id, speaker: settings.tts.voice, lang: langOf(settings) }).catch(() => {});
   }
   return true;
 }
@@ -3014,30 +3289,31 @@ async function toggleCommand(message, env, args, settings, section, label) {
 
 // --- Astraea's voice ---------------------------------------------------------
 
-let voiceBubbleWorks = null;
-
 async function sendTts(env, chatId, text, options = {}) {
-  if (!ttsAvailable(env)) return false;
+  const lang = options.lang || "en";
   const caption = options.caption;
-  if (voiceBubbleWorks !== false) {
-    try {
-      const audio = await synthesize(env, { text, format: "voice", speaker: options.speaker });
-      await tg.sendVoice(env, chatId, audio.bytes, {
-        filename: "astraea.ogg",
-        mimeType: "audio/ogg",
-        caption,
-        replyTo: options.replyTo,
-      });
-      voiceBubbleWorks = true;
-      console.log(`tts ${audio.model} -> voice (${audio.bytes.length} bytes)`);
-      return "voice";
-    } catch (err) {
-      voiceBubbleWorks = false;
-      console.error("sendVoice refused the audio", String((err && err.body) || (err && err.message) || "").slice(0, 160));
-    }
+  let audio = null;
+  try {
+    audio = await synthesize(env, { text, format: "voice", speaker: options.speaker, lang });
+  } catch (err) {
+    console.error("tts failed", String((err && err.body) || (err && err.message) || "").slice(0, 160));
+    return false;
+  }
+  // A voice bubble first, whatever the container: Telegram takes mp3 here too.
+  // If it refuses, the same bytes go out as an audio file.
+  try {
+    await tg.sendVoice(env, chatId, audio.bytes, {
+      filename: /ogg|opus/i.test(audio.mimeType || "") ? "astraea.ogg" : "astraea.mp3",
+      mimeType: audio.mimeType || "audio/mpeg",
+      caption,
+      replyTo: options.replyTo,
+    });
+    console.log(`tts ${audio.model} -> voice (${audio.bytes.length} bytes)`);
+    return "voice";
+  } catch (err) {
+    console.error("sendVoice refused the audio", String((err && err.body) || (err && err.message) || "").slice(0, 160));
   }
   try {
-    const audio = await synthesize(env, { text, format: "audio", speaker: options.speaker });
     await tg.sendAudio(env, chatId, audio.bytes, {
       filename: "astraea.mp3",
       mimeType: "audio/mpeg",
@@ -3075,12 +3351,13 @@ async function ttsCommand(message, env, args, settings) {
       await tg.sendMessage(
         env,
         chatId,
-        `Voice: ${(settings.tts && settings.tts.voice) || "default"}\nUse: tts voice asteria (or cora, helena, vesta, juno, aurora, iris, selena, ophelia)`,
+        `Voice: ${(settings.tts && settings.tts.voice) || "default"}\nUse: tts voice en-US-AriaNeural (or any Microsoft neural voice such as ar-EG-SalmaNeural, en-GB-SoniaNeural, en-US-JennyNeural)`,
         replyParams(message)
       );
       return;
     }
-    if (!/^[a-z]{3,20}$/.test(name)) {
+    const edgeName = /^[a-z]{2,3}-[a-z]{2}-[a-z]+neural$/i.test(parts[1] || "");
+    if (!/^[a-z]{3,20}$/.test(name) && !edgeName) {
       await tg.sendMessage(env, chatId, "That is not a voice name. Try: tts voice cora", replyParams(message));
       return;
     }
@@ -3134,7 +3411,7 @@ async function sayCommand(message, env, args, settings) {
     await tg.sendMessage(env, chatId, `One at a time - give me ${wait}s.`, replyParams(message));
     return;
   }
-  const mode = await sendTts(env, chatId, text.slice(0, 500), { replyTo: message.message_id, speaker: settings.tts.voice });
+  const mode = await sendTts(env, chatId, text.slice(0, 500), { replyTo: message.message_id, speaker: settings.tts.voice, lang: langOf(settings) });
   if (!mode) {
     await tg.sendMessage(
       env,
@@ -3204,10 +3481,10 @@ async function runVoiceAnnouncements(env) {
     const ann = settings && settings.voiceAnnounce;
     if (!ann || !ann.time || !ann.text || ann.time !== hhmm || ann.lastRun === today) continue;
     if (!settings.tts || !settings.tts.enabled) continue;
-    const spoken = await sendTts(env, chatId, ann.text, { caption: ann.text.slice(0, 200), speaker: settings.tts.voice });
+    const spoken = await sendTts(env, chatId, ann.text, { caption: ann.text.slice(0, 200), speaker: settings.tts.voice, lang: langOf(settings) });
     if (spoken) {
       try {
-        const mp3 = await synthesize(env, { text: ann.text, format: "audio" });
+        const mp3 = await synthesize(env, { text: ann.text, format: "audio", lang: langOf(settings) });
         dmBudget = await dmVoice(env, mp3.bytes, ann.text, dmBudget);
       } catch (err) {
         console.error("voice announcement dm tts failed", String((err && err.message) || err).slice(0, 140));
@@ -3226,9 +3503,19 @@ async function onCommand(message, env, text) {
   const isGroup = message.chat.type === "group" || message.chat.type === "supergroup";
 
   if (name === "start") {
-    await tg.sendMessage(env, chatId, START_TEXT, {
+    const lang = await chatLang(env, chatId);
+    const keyboard = isGroup && !(await requireAdmin(message, env)) ? memberMenuKeyboard(lang) : mainKeyboard(lang);
+    await tg.sendMessage(env, chatId, startText(lang), {
       parse_mode: "HTML",
-      reply_markup: { inline_keyboard: MENU_KEYBOARD },
+      reply_markup: { inline_keyboard: keyboard },
+    });
+    return;
+  }
+
+  if (name === "lang" || name === "language") {
+    const lang = await chatLang(env, chatId);
+    await tg.sendMessage(env, chatId, t(lang, "lang.choose"), {
+      reply_markup: { inline_keyboard: langKeyboard(lang) },
     });
     return;
   }
@@ -3265,7 +3552,7 @@ async function onCommand(message, env, text) {
     }
     const entries = await readLog(env, chatId, 10);
     const result = await safeAI(env, chatId, () =>
-      ask(env, { question: args, entries, preferred: settings.ai.provider })
+      ask(env, { question: args, entries, preferred: settings.ai.provider, lang: langOf(settings) })
     );
     if (result) await tg.sendMessage(env, chatId, result.text, replyParams(message)).catch(() => {});
     return;
@@ -3352,8 +3639,9 @@ async function onCommand(message, env, text) {
       parse_mode: "HTML",
       reply_markup: { inline_keyboard: [[{ text: "Yes (0)", callback_data: "sg:y" }, { text: "No (0)", callback_data: "sg:n" }]] },
     });
-    if (sent && sent.message_id && env.STATE) {
-      await env.STATE.put(`sg:${chatId}:${sent.message_id}`, JSON.stringify({ y: [], n: [] }), { expirationTtl: 7 * 86400 });
+    const sgId = firstMessageId(sent);
+    if (sgId && env.STATE) {
+      await env.STATE.put(`sg:${chatId}:${sgId}`, JSON.stringify({ y: [], n: [] }), { expirationTtl: 7 * 86400 });
     }
     return;
   }
@@ -3388,7 +3676,7 @@ async function onCommand(message, env, text) {
     }
     const settings = await getSettings(env, chatId);
     const result = await safeAI(env, chatId, () =>
-      summarize(env, { entries, preferred: settings.ai.provider })
+      summarize(env, { entries, preferred: settings.ai.provider, lang: langOf(settings) })
     );
     if (result) {
       await tg.sendMessage(env, chatId, `Summary of the last ${entries.length} messages:\n\n${result.text}`, replyParams(message)).catch(() => {});
@@ -3413,6 +3701,110 @@ async function onCommand(message, env, text) {
 
   if (name === "notify") {
     await notifyCommand(message, env, args, isGroup);
+    return;
+  }
+
+  if (TEXT_TASKS[name]) {
+    const lang = await chatLang(env, chatId);
+    const replied = message.reply_to_message ? message.reply_to_message.text || message.reply_to_message.caption || "" : "";
+    const source = String(args || "").trim() || String(replied || "").trim();
+    if (source.length < 3) {
+      await tg.sendMessage(env, chatId, tt(lang, "src"), replyParams(message));
+      return;
+    }
+    const wait = cooling(`txt:${chatId}:${message.from && message.from.id}`, 5000);
+    if (wait) {
+      await tg.sendMessage(env, chatId, tt(lang, "wait", { s: wait }), replyParams(message));
+      return;
+    }
+    const textSettings = await getSettings(env, chatId);
+    if (!textSettings.ai.enabled) {
+      await tg.sendMessage(env, chatId, t(lang, "err.ai"), replyParams(message));
+      return;
+    }
+    const result = await safeAI(env, chatId, () =>
+      ask(env, { question: `${TEXT_TASKS[name]}\n\n${source.slice(0, 4000)}`, lang })
+    );
+    if (result) await tg.sendMessage(env, chatId, result.text, replyParams(message)).catch(() => {});
+    return;
+  }
+
+  if (TOOL_WORDS.has(name)) {
+    const lang = await chatLang(env, chatId);
+    const replied = message.reply_to_message ? message.reply_to_message.text || message.reply_to_message.caption || "" : "";
+    const out = await runTool(name, args, {
+      lang,
+      env,
+      chatId,
+      userId: message.from && message.from.id,
+      replyText: replied,
+      by: displayName(message.from || {}),
+    }).catch(() => null);
+    if (!out) {
+      await tg.sendMessage(env, chatId, tt(lang, "fail"), replyParams(message));
+      return;
+    }
+    if (out.photo) {
+      await tg.sendPhoto(env, chatId, out.photo, { caption: out.caption || "", replyTo: message.message_id }).catch(() => {});
+      return;
+    }
+    await tg.sendMessage(env, chatId, out.text, out.html ? { parse_mode: "HTML", ...replyParams(message) } : replyParams(message));
+    return;
+  }
+
+  if (GAMES2_WORDS.has(name)) {
+    const lang = await chatLang(env, chatId);
+    await games2Command(message, env, name, args, lang);
+    return;
+  }
+
+  if (EXTRA_WORDS.has(name)) {
+    const lang = await chatLang(env, chatId);
+    await extraCommand(message, env, name, args, lang);
+    return;
+  }
+
+  if (TOOL3_WORDS.has(name)) {
+    const lang = await chatLang(env, chatId);
+    // An image command reads the photo it is replying to, so fetch it once here
+    // and hand the bytes to the tool.
+    let photoBytes = null;
+    let photoMime = "";
+    const replied = message.reply_to_message || {};
+    const photo = Array.isArray(replied.photo) && replied.photo.length ? replied.photo[replied.photo.length - 1] : null;
+    const doc = replied.document || null;
+    const fileId = photo ? photo.file_id : doc && String(doc.mime_type || "").startsWith("image/") ? doc.file_id : null;
+    if (fileId) {
+      photoBytes = await tg.downloadFile(env, fileId).catch(() => null);
+      photoMime = photo ? MIME_JPEG : (doc && doc.mime_type) || MIME_JPEG;
+    }
+    const out = await runTool3(name, args, { lang, env, chatId, photoBytes, photoMime }).catch(() => null);
+    if (!out) {
+      await tg.sendMessage(env, chatId, tt(lang, "fail"), replyParams(message));
+      return;
+    }
+    if (out.photoBytes) {
+      await tg.sendPhotoBytes(env, chatId, out.photoBytes, { caption: out.caption || "", replyTo: message.message_id }).catch(() => {});
+      return;
+    }
+    await tg.sendMessage(env, chatId, out.text, replyParams(message));
+    return;
+  }
+
+  if (TOOL2_WORDS.has(name)) {
+    const lang = await chatLang(env, chatId);
+    const out = await runTool2(name, args, { lang, env, chatId }).catch(() => null);
+    if (!out) {
+      // A service that did not answer is not an unknown command: say the one
+      // short line in the chat language and leave the bot running.
+      await tg.sendMessage(env, chatId, tt(lang, "fail"), replyParams(message));
+      return;
+    }
+    if (out.photo) {
+      await tg.sendPhoto(env, chatId, out.photo, { caption: out.caption || "", replyTo: message.message_id }).catch(() => {});
+      return;
+    }
+    await tg.sendMessage(env, chatId, out.text, out.html ? { parse_mode: "HTML", ...replyParams(message) } : replyParams(message));
     return;
   }
 
@@ -3564,8 +3956,25 @@ async function onCommand(message, env, text) {
     return buyCommand(message, env, chatId, args);
   }
 
-  if (!adminCommands.has(name)) {
-    await tg.sendMessage(env, chatId, "No idea what that one means. /help has the list, and it is shorter than it looks.", replyParams(message));
+  // The arcade runs for members in a group and in her DM. Only setup needs an
+  // admin, and in a DM the person talking to her owns the place.
+  if (GAME_WORD_COMMANDS.has(name)) {
+    return gameAction(name, message, env, args);
+  }
+
+  if (name === "quiz" || name === "game" || name === "challenge") {
+    const setup = /^(add|del|delete|daily|set|end|stop|reset|off)\b/i.test(String(args || ""));
+    if (setup && isGroup && !(await requireAdmin(message, env))) {
+      await tg.sendMessage(env, chatId, t(await chatLang(env, chatId), "err.setup"), replyParams(message));
+      return;
+    }
+    const gameSettings = await getSettings(env, chatId);
+    if (name === "quiz") return quizCommand(message, env, args, gameSettings);
+    if (name === "game") return gameCommand(message, env, args, gameSettings);
+    return challengeCommand(message, env, args, gameSettings);
+  }
+
+  if (!adminCommands.has(name)) {    await tg.sendMessage(env, chatId, t(await chatLang(env, chatId), "err.unknown"), replyParams(message));
     return;
   }
   if (!isGroup) {
@@ -3573,7 +3982,7 @@ async function onCommand(message, env, text) {
     return;
   }
   if (!(await requireAdmin(message, env))) {
-    await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+    await tg.sendMessage(env, chatId, t(await chatLang(env, chatId), "err.admins"), replyParams(message));
     return;
   }
 
@@ -4281,7 +4690,7 @@ async function runSchedules(env) {
         changed = true;
         const settings2 = await getSettings(env, chatId).catch(() => null);
         if (settings2 && settings2.tts && settings2.tts.enabled && settings2.tts.auto) {
-          await sendTts(env, chatId, item.text).catch(() => {});
+          await sendTts(env, chatId, item.text, { lang: langOf(settings2) }).catch(() => {});
         }
       } catch {
         /* group may be gone */
@@ -4316,6 +4725,624 @@ async function runCaptchaSweep(env) {
 }
 
 
+// --- games -------------------------------------------------------------------
+// A small arcade. Every game runs in a group and in her DM, scores stay per
+// chat, and every answer is one or two lines with a button to go again.
+
+function gamesKeyboard(lang) {
+  return [
+    [
+      { text: `🎲 ${t(lang, "g.dice")}`, callback_data: "gm:dice" },
+      { text: `🎯 ${t(lang, "g.guess")}`, callback_data: "gm:guess" },
+    ],
+    [
+      { text: `🔮 ${t(lang, "g.ball")}`, callback_data: "gm:ball" },
+      { text: `😂 ${t(lang, "g.joke")}`, callback_data: "gm:joke" },
+    ],
+    [
+      { text: `🤔 ${t(lang, "g.wyr")}`, callback_data: "gm:wyr" },
+      { text: `🏆 ${t(lang, "g.board")}`, callback_data: "gm:board" },
+    ],
+    [
+      { text: `🧠 ${t(lang, "g.quiz")}`, callback_data: "gm:quiz" },
+      { text: `🪙 ${t(lang, "g.coin")}`, callback_data: "gm:coin" },
+    ],
+    [
+      { text: `🔤 ${t(lang, "g.word")}`, callback_data: "gm:word" },
+      { text: `↩️ ${t(lang, "btn.back")}`, callback_data: "menu:home" },
+    ],
+  ];
+}
+
+const GAME_WORD_COMMANDS = new Set(["dice", "coin", "flip", "ball", "wyr", "guess", "scramble"]);
+
+const EIGHT_BALL = [
+  "Yes. And you already knew that.",
+  "No. Next question.",
+  "Ask me again after coffee.",
+  "Absolutely, but bring snacks.",
+  "The odds say no. The vibes say maybe.",
+  "Yes, and it will be funnier than you expect.",
+  "Not today. Try tomorrow, the moon is better.",
+  "Signs point to yes, with a small side of chaos.",
+  "Nope, and you are lucky I am the one telling you.",
+  "Very likely. Do not overthink it.",
+  "Ask a simpler question and I will lie to you less.",
+  "Yes. Also, hydrate.",
+  "My gut says yes. My gut is usually hungry though.",
+  "Hmm. Sixty percent yes, forty percent drama.",
+  "Definitely not. You will thank me later.",
+  "Give it a week, then ask me again.",
+  "Yes, but only if you do the brave version.",
+  "The answer is yes and it comes with a plot twist.",
+  "Hard no. Soft maybe. Depends who is asking.",
+  "Go for it. Worst case, we get a good story.",
+];
+
+const WOULD_YOU_RATHER = [
+  ["🐢 a turtle that follows you everywhere", "🦜 a parrot that repeats your last sentence"],
+  ["☕ free coffee forever", "🍕 free pizza forever"],
+  ["🏃 run at the speed of sound", "🧠 read minds one hour a day"],
+  ["📱 a phone that never dies", "💻 a laptop that never lags"],
+  ["🎵 only hear songs you love", "🎬 only watch films you have never seen"],
+  ["🌧️ it rains every weekend", "☀️ it is hot every weekday"],
+  ["🚀 go to space once", "🐋 dive to the bottom of the sea once"],
+  ["🍫 never eat chocolate again", "🥤 never drink soda again"],
+  ["🗣️ always say what you think", "🤐 never speak for one day a week"],
+  ["⏰ wake up at 5am every day", "😴 sleep at 3am every night"],
+  ["🎮 the best gaming setup", "🏝️ a free trip every year"],
+  ["🕵️ know every secret in the group", "🙈 forget every embarrassing thing you did"],
+  ["🍳 only eat food you cooked", "🥡 only eat takeaway for a year"],
+  ["🎤 be famous for one week", "🤫 be invisible for one week"],
+  ["🐕 a dog that talks", "🐈 a cat that does your homework"],
+  ["🏆 win every argument", "😌 never need to argue"],
+  ["📚 remember everything you read", "🎧 remember every song you hear"],
+  ["🚗 a car that parks itself", "🧹 a robot that cleans your room"],
+  ["🌍 travel anywhere for free", "💰 get paid to stay home"],
+  ["🎲 luck in every game", "😅 no bad luck for a year"],
+];
+
+const DICE_QUIPS = [
+  "The dice have spoken.",
+  "Not bad. I have seen worse.",
+  "Rude dice.",
+  "Somebody bribed those dice.",
+  "That is a number, all right.",
+  "Fortune is warming up.",
+];
+
+const COIN_SIDES = [
+  "The universe says yes.",
+  "Not today.",
+  "Fate flipped it. Blame fate.",
+  "Coins do not lie. Much.",
+];
+
+const GUESS_MAX_TRIES = 7;
+
+function playAgain(callback, rows = [], lang = "en") {
+  return {
+    inline_keyboard: [
+      ...rows,
+      [
+        { text: `▶️ ${t(lang, "btn.again")}`, callback_data: callback },
+        { text: `🎮 ${t(lang, "btn.games")}`, callback_data: "gm:menu" },
+      ],
+    ],
+  };
+}
+
+async function sendGameMenu(env, chatId, lang = "en") {
+  await tg.sendMessage(env, chatId, `🎮 ${t(lang, "menu.games_title")}`, {
+    reply_markup: { inline_keyboard: gamesKeyboard(lang) },
+  });
+}
+
+// Content the model writes for a non-English chat, so the joke or the choice
+// arrives in the reader's language instead of the English bank.
+async function aiText(env, call) {
+  try {
+    const out = await call();
+    return out && out.text ? String(out.text).trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function rollDiceText(arg, lang = "en") {
+  const count = Math.min(6, Math.max(1, Number(arg) || 2));
+  const rolls = Array.from({ length: count }, () => 1 + Math.floor(Math.random() * 6));
+  const total = rolls.reduce((sum, n) => sum + n, 0);
+  const doubles = rolls.length > 1 && rolls.every((n) => n === rolls[0]);
+  const line = t(lang, "dice.line", { rolls: rolls.join(" + "), total });
+  // The quips are English one-liners; other languages just get the numbers.
+  if (doubles) return `${line}\n${t(lang, "dice.doubles")}`;
+  return lang === "en" ? `${line}\n${pickFrom(DICE_QUIPS)}` : line;
+}
+
+function coinText(lang = "en") {
+  const heads = Math.random() < 0.5;
+  const side = heads ? t(lang, "coin.heads") : t(lang, "coin.tails");
+  return lang === "en" ? `${side} ${pickFrom(COIN_SIDES)}` : side;
+}
+
+async function eightBallText(env, chatId, question, lang = "en") {
+  const asked = String(question || "").trim().slice(0, 120);
+  let answer = "";
+  if (lang !== "en") {
+    answer = await aiText(env, () => makeCreative(env, { kind: "ball", lang }));
+  }
+  if (!answer) answer = pickFrom(EIGHT_BALL);
+  return asked ? `🔮 <i>${escapeHtml(asked)}</i>\n${escapeHtml(answer)}` : `🔮 ${escapeHtml(answer)}`;
+}
+
+async function jokeText(env, chatId, settings, lang = "en") {
+  try {
+    const out = await makeJoke(env, { preferred: settings && settings.ai ? settings.ai.provider : null, lang });
+    const line = String((out && out.text) || "").replace(/\s+/g, " ").trim().slice(0, 300);
+    if (line) return `😂 ${escapeHtml(line)}`;
+  } catch {
+    /* the bank always has one */
+  }
+  return `😂 ${pickFrom(JOKES)}`;
+}
+
+const GAMES2_WORDS = new Set(["flag", "logo", "mathduel", "hangman", "wordchain"]);
+
+function g2Keyboard(labels) {
+  const rows = [];
+  for (let i = 0; i < labels.length; i += 2) {
+    rows.push(labels.slice(i, i + 2).map((label, j) => ({ text: String(label).slice(0, 28), callback_data: `g2:a:${i + j}` })));
+  }
+  return { inline_keyboard: rows };
+}
+
+function replyTo(message) {
+  return { message_id: message.message_id, allow_sending_without_reply: true };
+}
+
+async function games2Command(message, env, name, args, lang) {
+  const chatId = message.chat.id;
+  const raw = String(args || "").trim();
+
+  if (name === "flag" || name === "logo") {
+    const bank = name === "flag" ? FLAGS : LOGOS;
+    const row = pick(bank, 1)[0];
+    const answer = name === "flag" ? (lang === "ar" ? row[2] : row[1]) : row[1];
+    const decoys = name === "flag"
+      ? pick(bank.filter((other) => other !== row), 3).map((other) => (lang === "ar" ? other[2] : other[1]))
+      : row[2];
+    const options = pick([answer, ...decoys], 4);
+    const head = g(lang, name === "flag" ? "flag_head" : "logo_head");
+    const sent = await tg.sendMessage(env, chatId, `${head}\n${row[0]}`, { reply_markup: g2Keyboard(options), reply_parameters: replyTo(message) });
+    const messageId = firstMessageId(sent);
+    if (messageId) await storePut(env, `g2:${chatId}:${messageId}`, { answer, options, kind: name }, 1800);
+    return;
+  }
+
+  if (name === "mathduel") {
+    const problem = mathProblem();
+    await storePut(env, `g2live:${chatId}`, { kind: "math", answer: String(problem.a) }, 900);
+    await tg.sendMessage(env, chatId, `${g(lang, "math_head")}\n<b>${problem.q} = ?</b>\n\n${g(lang, "math_ask")}`, {
+      parse_mode: "HTML",
+      reply_parameters: replyTo(message),
+    });
+    return;
+  }
+
+  if (name === "hangman" || name === "wordchain") {
+    await games2Turn(message, env, name, raw, lang);
+    return;
+  }
+}
+
+// One turn of hangman or wordchain. The command and a plain chat message both
+// land here, so a player can type "hangman" once and then just send letters.
+async function games2Turn(message, env, name, raw, lang) {
+  const chatId = message.chat.id;
+  const key = `g2live:${chatId}`;
+  const state = await storeGet(env, key);
+  const active = state && state.kind === name ? state : null;
+  const bank = words(lang);
+
+  if (name === "hangman") {
+    if (!active) {
+      const word = pick(bank, 1)[0];
+      await storePut(env, key, { kind: "hangman", word, guessed: [], tries: 6 }, 1800);
+      await tg.sendMessage(env, chatId, `${g(lang, "hang_head")}\n<code>${maskWord(word, new Set())}</code>\n\n${g(lang, "hang_guess")}`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+      return true;
+    }
+    const letter = String(raw || "").trim().slice(0, 1).toLowerCase();
+    if (!letter || !/^[a-z\u0600-\u06FF\u0400-\u04FF\u0900-\u097F\u4e00-\u9fff]$/i.test(letter)) {
+      await tg.sendMessage(env, chatId, g(lang, "hang_guess"), { reply_parameters: replyTo(message) });
+      return true;
+    }
+    const guessed = new Set(active.guessed || []);
+    guessed.add(letter);
+    const solved = [...active.word].every((ch) => ch === " " || guessed.has(ch.toLowerCase()));
+    if (solved) {
+      await storeDel(env, key);
+      await tg.sendMessage(env, chatId, `${g(lang, "hang_win")}: <b>${escapeHtml(active.word)}</b>`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+      return true;
+    }
+    const wrong = [...guessed].filter((ch) => !active.word.toLowerCase().includes(ch)).length;
+    const tries = 6 - wrong;
+    if (tries <= 0) {
+      await storeDel(env, key);
+      await tg.sendMessage(env, chatId, `${g(lang, "hang_lose")}: <b>${escapeHtml(active.word)}</b>`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+      return true;
+    }
+    await storePut(env, key, { kind: "hangman", word: active.word, guessed: [...guessed], tries }, 1800);
+    await tg.sendMessage(env, chatId, `<code>${maskWord(active.word, guessed)}</code>\n${"❤️".repeat(tries)}`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+    return true;
+  }
+
+  // wordchain
+  if (!active) {
+    const start = pick(bank, 1)[0];
+    await storePut(env, key, { kind: "wordchain", last: start, used: [start] }, 3600);
+    await tg.sendMessage(env, chatId, `${g(lang, "chain_head")}\n${g(lang, "chain_start")} <b>${escapeHtml(start)}</b>`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+    return true;
+  }
+  const word = String(raw || "").trim().split(/\s+/)[0].toLowerCase();
+  const need = String(active.last).slice(-1).toLowerCase();
+  const used = active.used || [];
+  if (!word || word[0] !== need || used.includes(word)) {
+    await tg.sendMessage(env, chatId, `${g(lang, "chain_no")}\n${g(lang, "chain_next")} <b>${escapeHtml(need)}</b>`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+    return true;
+  }
+  const reply = pick(bank.filter((w) => w[0].toLowerCase() === word.slice(-1) && !used.includes(w)), 1)[0];
+  if (!reply) {
+    await storeDel(env, key);
+    await tg.sendMessage(env, chatId, `${g(lang, "chain_ok")}: ${escapeHtml(word)} 🎉`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+    return true;
+  }
+  await storePut(env, key, { kind: "wordchain", last: reply, used: [...used, word, reply] }, 3600);
+  await tg.sendMessage(env, chatId, `${g(lang, "chain_ok")}: <b>${escapeHtml(reply)}</b>`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+  return true;
+}
+
+// A plain message during a game is a move, not a question for the AI. Kept to
+// one extra read: the game state lives in a single key per chat.
+async function games2Live(message, env, text) {
+  const chatId = message.chat.id;
+  const body = String(text || "").trim();
+  if (!body || body.length > 24 || body.startsWith("/")) return false;
+  const state = await storeGet(env, `g2live:${chatId}`).catch(() => null);
+  if (!state) return false;
+  const lang = await chatLang(env, chatId);
+
+  if (state.kind === "math") {
+    if (!/^[-+]?[\d\s.,]+$/.test(body)) return false;
+    const guess = Number(body.replace(/[^\d.-]/g, ""));
+    if (Number.isFinite(guess) && String(guess) === String(state.answer)) {
+      await storeDel(env, `g2live:${chatId}`);
+      const who = displayName(message.from || {});
+      await tg.sendMessage(env, chatId, `🎉 ${escapeHtml(who)}: ${g(lang, "answer_ok")} \u2014 <b>${escapeHtml(String(state.answer))}</b>`, {
+        parse_mode: "HTML",
+        reply_parameters: replyTo(message),
+      }).catch(() => {});
+    }
+    return true;
+  }
+  if (state.kind === "hangman" && body.length === 1) {
+    await games2Turn(message, env, "hangman", body, lang);
+    return true;
+  }
+  if (state.kind === "wordchain" && /^\S+$/.test(body)) {
+    const need = String(state.last || "").slice(-1).toLowerCase();
+    if (body.toLowerCase()[0] !== need) return false;
+    await games2Turn(message, env, "wordchain", body, lang);
+    return true;
+  }
+  return false;
+}
+
+const EXTRA_WORDS = new Set(["pdf_chat", "exif", "burn", "fake_id", "tempmail"]);
+
+const XEN = {
+  burn_head: "This message deletes itself in 10 seconds.",
+  burn_none: "Send the text with the command, or reply to a message.",
+  exif_none: "Reply to a photo and I'll read what's hidden in it.",
+  exif_head: "What this photo reveals",
+  exif_empty: "No camera, no location, no date. Clean photo.",
+  pdf_none: "Reply to a PDF file and I'll read it for you.",
+  pdf_loaded: "Read it: {n} characters. Ask me anything about it.",
+  pdf_fail: "I couldn't pull text out of that PDF. It may be scanned pages.",
+  temp_head: "Your temp inbox",
+  temp_check: "Check with: /tempmail check",
+  temp_none: "Inbox is empty. Codes show up here when they arrive.",
+  fake_head: "Fake test data, for testing sites only",
+};
+
+function x(lang, key, vars) {
+  let out = XEN[key] || "";
+  if (vars) for (const [k, v] of Object.entries(vars)) out = out.split(`{${k}}`).join(String(v));
+  return out;
+}
+
+function qs(params) {
+  return Object.entries(params)
+    .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
+    .join("&");
+}
+
+async function extraCommand(message, env, name, args, lang) {
+  const chatId = message.chat.id;
+  const raw = String(args || "").trim();
+  const replied = message.reply_to_message || {};
+
+  if (name === "burn") {
+    const body = raw || replied.text || replied.caption || "";
+    if (!body) {
+      await tg.sendMessage(env, chatId, x(lang, "burn_none"), replyParams(message));
+      return;
+    }
+    const sent = await tg.sendMessage(env, chatId, `🔥 ${x(lang, "burn_head")}\n\n${body}`.slice(0, 3900));
+    const mid = firstMessageId(sent);
+    if (mid && ctxRef && typeof ctxRef.waitUntil === "function") {
+      ctxRef.waitUntil((async () => {
+        await new Promise((done) => setTimeout(done, 10000));
+        await tg.deleteMessage(env, chatId, mid).catch(() => {});
+      })());
+    }
+    return;
+  }
+
+  if (name === "exif") {
+    const photo = Array.isArray(replied.photo) && replied.photo.length ? replied.photo[replied.photo.length - 1] : null;
+    const doc = replied.document || null;
+    const fileId = photo ? photo.file_id : doc && String(doc.mime_type || "").startsWith("image/") ? doc.file_id : null;
+    if (!fileId) {
+      await tg.sendMessage(env, chatId, x(lang, "exif_none"), replyParams(message));
+      return;
+    }
+    const bytes = await tg.downloadFile(env, fileId).catch(() => null);
+    if (!bytes) {
+      await tg.sendMessage(env, chatId, tt(lang, "fail"), replyParams(message));
+      return;
+    }
+    const meta = readExif(bytes);
+    const lines = [];
+    if (meta) {
+      if (meta.make || meta.model) lines.push(`📱 ${escapeHtml([meta.make, meta.model].filter(Boolean).join(" "))}`);
+      if (meta.taken || meta.date) lines.push(`🗓 ${escapeHtml(meta.taken || meta.date)}`);
+      if (meta.w && meta.h) lines.push(`🖼 ${meta.w}x${meta.h}`);
+      if (meta.software) lines.push(`⚙️ ${escapeHtml(meta.software)}`);
+      const gps = meta.gps || {};
+      if (gps.lat && gps.lon) {
+        const lat = dmsToDeg(gps.lat, gps.latRef);
+        const lon = dmsToDeg(gps.lon, gps.lonRef);
+        lines.push(`📍 ${lat.toFixed(5)}, ${lon.toFixed(5)}\nhttps://maps.google.com/?q=${lat.toFixed(5)},${lon.toFixed(5)}`);
+      }
+    }
+    if (!lines.length) {
+      await tg.sendMessage(env, chatId, x(lang, "exif_empty"), replyParams(message));
+      return;
+    }
+    await tg.sendMessage(env, chatId, `<b>${x(lang, "exif_head")}</b>\n${lines.join("\n")}`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+    return;
+  }
+
+  if (name === "pdf_chat") {
+    const doc = replied.document || null;
+    const isPdf = doc && (/pdf/i.test(String(doc.mime_type || "")) || /\.pdf$/i.test(String(doc.file_name || "")));
+    if (isPdf) {
+      if (Number(doc.file_size || 0) > 15 * 1024 * 1024) {
+        await tg.sendMessage(env, chatId, x(lang, "pdf_fail"), replyParams(message));
+        return;
+      }
+      const bytes = await tg.downloadFile(env, doc.file_id).catch(() => null);
+      if (!bytes) {
+        await tg.sendMessage(env, chatId, tt(lang, "fail"), replyParams(message));
+        return;
+      }
+      const text = await pdfToText(bytes).catch(() => "");
+      if (!text || text.length < 40) {
+        await tg.sendMessage(env, chatId, x(lang, "pdf_fail"), replyParams(message));
+        return;
+      }
+      await storePut(env, `pdf:${chatId}`, { name: String(doc.file_name || "PDF").slice(0, 60), text }, 7200);
+      await tg.sendMessage(env, chatId, `📄 ${x(lang, "pdf_loaded", { n: text.length })}`, replyParams(message));
+      return;
+    }
+    const saved = await storeGet(env, `pdf:${chatId}`).catch(() => null);
+    if (!saved || !saved.text) {
+      await tg.sendMessage(env, chatId, x(lang, "pdf_none"), replyParams(message));
+      return;
+    }
+    const question = raw || replied.text || "";
+    if (!question) {
+      await tg.sendMessage(env, chatId, x(lang, "pdf_none"), replyParams(message));
+      return;
+    }
+    const answer = await runChat(env, {
+      messages: [
+        {
+          role: "system",
+          content: `${PDF_ANSWER_PROMPT}${saved.name}\n\n${saved.text}`,
+        },
+        { role: "user", content: question.slice(0, 500) },
+      ],
+      maxTokens: 500,
+    }).catch(() => null);
+    const out = String((answer && answer.text) || "").trim();
+    await tg.sendMessage(env, chatId, out ? out.slice(0, 3500) : tt(lang, "fail"), replyParams(message));
+    return;
+  }
+
+  if (name === "fake_id") {
+    const first = pick(FAKE.first, 1)[0];
+    const last = pick(FAKE.last, 1)[0];
+    const street = pick(FAKE.street, 1)[0];
+    const city = pick(FAKE.city, 1)[0];
+    const year = 1970 + Math.floor(Math.random() * 35);
+    const month = 1 + Math.floor(Math.random() * 12);
+    const day = 1 + Math.floor(Math.random() * 28);
+    const phone = `+1 555 ${String(100 + Math.floor(Math.random() * 899))} ${String(1000 + Math.floor(Math.random() * 8999))}`;
+    const lines = [
+      `👤 ${first} ${last}`,
+      `🏠 ${10 + Math.floor(Math.random() * 980)} ${street}, ${city}`,
+      `📞 ${phone}`,
+      `📧 ${first.toLowerCase()}.${last.toLowerCase()}${Math.floor(Math.random() * 90) + 10}@example.com`,
+      `🎂 ${String(day).padStart(2, "0")}/${String(month).padStart(2, "0")}/${year}`,
+      `💳 4242 4242 4242 4242 · 12/30 · 123`,
+    ];
+    await tg.sendMessage(env, chatId, `<b>${x(lang, "fake_head")}</b>\n${lines.join("\n")}`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+    return;
+  }
+
+  if (name === "tempmail") {
+    const mode = raw.toLowerCase().split(/\s+/)[0];
+    const UA = BOT_UA;
+    const call = async (params) => {
+      const url = `https://api.guerrillamail.com/ajax.php?${params}`;
+      const res = await fetch(url, { headers: { accept: "application/json", "user-agent": UA } });
+      if (!res.ok) return null;
+      return res.json().catch(() => null);
+    };
+    let box = await storeGet(env, `tmpmail:${chatId}`).catch(() => null);
+
+    if (!box || mode === "new") {
+      const made = await call(qs({ f: "get_email_address", lang: "en" })).catch(() => null);
+      if (!made || !made.email_addr) {
+        await tg.sendMessage(env, chatId, tt(lang, "fail"), replyParams(message));
+        return;
+      }
+      const nice = `astraea${Math.floor(Math.random() * 90000) + 10000}`;
+      const named = await call(qs({ f: "set_email_user", email_user: nice, sid_token: made.sid_token, lang: "en" })).catch(() => null);
+      box = { address: (named && named.email_addr) || made.email_addr, sid: (named && named.sid_token) || made.sid_token, seen: [] };
+      await storePut(env, `tmpmail:${chatId}`, box, 3300);
+      await tg.sendMessage(env, chatId, `📨 <b>${x(lang, "temp_head")}</b>\n<code>${escapeHtml(box.address)}</code>\n\n${x(lang, "temp_check")}`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+      return;
+    }
+
+    const list = await call(qs({ f: "check_email", seq: 0, sid_token: box.sid, lang: "en" })).catch(() => null);
+    const rows = (list && Array.isArray(list.list)) ? list.list : [];
+    if (!rows.length) {
+      await tg.sendMessage(env, chatId, `📨 <code>${escapeHtml(box.address)}</code>\n${x(lang, "temp_none")}`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+      return;
+    }
+    const top = rows.slice(0, 5).map((m) => `• <b>${escapeHtml(String(m.mail_subject || "(no subject)").slice(0, 60))}</b>\n  ${escapeHtml(String(m.mail_from || "?").slice(0, 40))}`);
+    const newest = rows[rows.length - 1];
+    const full = await call(qs({ f: "fetch_email", email_id: newest.mail_id, sid_token: box.sid, lang: "en" })).catch(() => null);
+    const body = full && full.mail_body ? String(full.mail_body).replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim().slice(0, 700) : "";
+    await tg.sendMessage(env, chatId, `📨 <code>${escapeHtml(box.address)}</code>\n${top.join("\n")}${body ? `\n\n${escapeHtml(body)}` : ""}`, { parse_mode: "HTML", reply_parameters: replyTo(message) });
+    return;
+  }
+
+}
+
+const FAKE = {
+  first: "Omar|Layla|Adam|Nour|Youssef|Maya|Karim|Sara|Ali|Hana|Daniel|Emma|Lucas|Sofia|Noah|Mila".split("|"),
+  last: "Hassan|Ibrahim|Fahmy|Nasser|Saleh|Kamal|Rashid|Fouad|Miller|Brooks|Silva|Novak|Kim|Reyes".split("|"),
+  street: "Maple St|El Nil St|Oak Ave|Corniche Rd|Pine Ln|Garden St|King Rd|Harbor Dr".split("|"),
+  city: "Cairo|Alexandria|Dubai|Austin|Lisbon|Berlin|Toronto|Istanbul|Manchester|Nairobi".split("|"),
+};
+
+async function wyrPair(env, chatId, lang = "en") {
+  // Local first: every language has its own pairs in i18n-games.js, so a game
+  // costs no AI quota and keeps working after the free tier is spent.
+  return pickFrom(wyrPairs(lang));
+}
+
+function wyrText(pair, lang = "en") {
+  return [t(lang, "wyr.title"), `🅰️ ${escapeHtml(pair[0])}`, `🅱️ ${escapeHtml(pair[1])}`].join("\n");
+}
+
+function wyrKeyboard(lang = "en") {
+  return {
+    inline_keyboard: [
+      [
+        { text: "🅰️ A", callback_data: "gm:wyr:a" },
+        { text: "🅱️ B", callback_data: "gm:wyr:b" },
+      ],
+      [
+        { text: `🔄 ${t(lang, "btn.newone")}`, callback_data: "gm:wyr" },
+        { text: `🎮 ${t(lang, "btn.games")}`, callback_data: "gm:menu" },
+      ],
+    ],
+  };
+}
+
+function guessKey(chatId, userId) {
+  return `gn:${chatId}:${userId}`;
+}
+
+async function startGuess(env, chatId, user, lang = "en") {
+  const secret = 1 + Math.floor(Math.random() * 100);
+  await storePut(env, guessKey(chatId, user.id), { secret, tries: 0, name: displayName(user) }, 900);
+  await tg.sendMessage(env, chatId, t(lang, "guess.start", { tries: GUESS_MAX_TRIES }), {
+    reply_markup: playAgain("gm:guess", [], lang),
+  });
+}
+
+// A bare number while a round is open is a guess, in a group or in her DM.
+async function checkGuessNumber(env, chatId, message) {
+  const user = (message && message.from) || {};
+  if (!user.id) return false;
+  const raw = String(message.text || "").trim();
+  if (!/^\d{1,3}$/.test(raw)) return false;
+  const key = guessKey(chatId, user.id);
+  const game = await storeGet(env, key);
+  if (!game || !game.secret) return false;
+  const guess = Number(raw);
+  if (guess < 1 || guess > 100) return false;
+  const tries = Number(game.tries || 0) + 1;
+  const lang = await chatLang(env, chatId);
+  if (guess === game.secret) {
+    await storeDel(env, key);
+    await addPoint(env, chatId, user.id, displayName(user));
+    const praise = t(lang, tries === 1 ? "guess.praise1" : tries <= 3 ? "guess.praise2" : "guess.praise3");
+    await tg.sendMessage(env, chatId, t(lang, "guess.win", { secret: game.secret, tries, praise }), {
+      parse_mode: "HTML",
+      reply_markup: playAgain("gm:guess", [[{ text: `🏆 ${t(lang, "g.board")}`, callback_data: "gm:board" }]], lang),
+    });
+    return true;
+  }
+  if (tries >= GUESS_MAX_TRIES) {
+    await storeDel(env, key);
+    await tg.sendMessage(env, chatId, t(lang, "guess.lose", { secret: game.secret, tries: GUESS_MAX_TRIES }), {
+      parse_mode: "HTML",
+      reply_markup: playAgain("gm:guess", [], lang),
+    });
+    return true;
+  }
+  await storePut(env, key, { ...game, tries }, 900);
+  const left = GUESS_MAX_TRIES - tries;
+  await tg.sendMessage(env, chatId, t(lang, guess < game.secret ? "guess.higher" : "guess.lower", { left }));
+  return true;
+}
+
+async function gameAction(name, message, env, args) {
+  const chatId = message.chat.id;
+  const lang = await chatLang(env, chatId);
+  if (name === "dice") {
+    await tg.sendMessage(env, chatId, rollDiceText(args, lang), { parse_mode: "HTML", reply_markup: playAgain("gm:dice", [], lang) });
+    return;
+  }
+  if (name === "coin" || name === "flip") {
+    await tg.sendMessage(env, chatId, coinText(lang), { reply_markup: playAgain("gm:coin", [], lang) });
+    return;
+  }
+  if (name === "ball") {
+    await tg.sendMessage(env, chatId, await eightBallText(env, chatId, args, lang), { parse_mode: "HTML", reply_markup: playAgain("gm:ball", [], lang) });
+    return;
+  }
+  if (name === "wyr") {
+    const pair = await wyrPair(env, chatId, lang);
+    const sent = await tg.sendMessage(env, chatId, wyrText(pair, lang), { parse_mode: "HTML", reply_markup: wyrKeyboard(lang) });
+    const sentId = firstMessageId(sent);
+    if (sentId) await storePut(env, `wyr:${chatId}:${sentId}`, { a: [], b: [], pair }, 86400);
+    return;
+  }
+  if (name === "guess") {
+    await startGuess(env, chatId, message.from || {}, lang);
+    return;
+  }
+  await gameCommand(message, env, "");
+}
+
 function quizKeyboard(options) {
   return options.map((label, index) => [{ text: label.slice(0, 60), callback_data: `qz:${index}` }]);
 }
@@ -4327,12 +5354,13 @@ async function postQuiz(env, chatId, question, preferred) {
     [options[i], options[j]] = [options[j], options[i]];
   }
   const correctIndex = options.indexOf(question.correct);
-  const header = question.ai ? "<b>Quiz (AI-generated question)</b>" : "<b>Quiz</b>";
-  const sent = await tg.sendMessage(env, chatId, `${header}\n${escapeHtml(question.q)}\n\nFirst correct answer earns a point.`, {
+  const lang = await chatLang(env, chatId);
+  const header = question.ai ? t(lang, "quiz.ai") : t(lang, "quiz.title");
+  const sent = await tg.sendMessage(env, chatId, `${header}\n${escapeHtml(question.q)}\n\n${t(lang, "quiz.first")}`, {
     parse_mode: "HTML",
-    reply_markup: { inline_keyboard: quizKeyboard(options) },
+    reply_markup: { inline_keyboard: [...quizKeyboard(options), [{ text: "🎮 Games", callback_data: "gm:menu" }]] },
   });
-  const messageId = sent && sent.message_id;
+  const messageId = firstMessageId(sent);
   if (messageId && env.STATE) {
     await env.STATE.put(`qa:${chatId}:${messageId}`, JSON.stringify({ correct: correctIndex, winner: null }), { expirationTtl: 3600 });
   }
@@ -4349,7 +5377,13 @@ async function quizCommand(message, env, args, settings) {
       await postQuiz(env, chatId, { q: pick.q, correct: pick.correct, wrongs: pick.wrongs, ai: false }, settings.ai.provider);
       return;
     }
-    const out = await safeAI(env, chatId, () => makeQuiz(env, { preferred: settings.ai.provider }));
+    if (lower !== "ai") {
+      const local = quizQuestions(langOf(settings));
+      const pick = local[Math.floor(Math.random() * local.length)];
+      await postQuiz(env, chatId, { q: pick.q, correct: pick.correct, wrongs: pick.wrongs, ai: false }, settings.ai.provider);
+      return;
+    }
+    const out = await safeAI(env, chatId, () => makeQuiz(env, { preferred: settings.ai.provider, lang: langOf(settings) }));
     if (!out) return;
     let parsed = null;
     try {
@@ -4417,13 +5451,14 @@ async function leaderboardText(env, chatId, askerId, settings) {
     rows.push();
   }
   rows.sort((a, b) => b.score - a.score);
+  const lang = langOf(settings);
   const lines = rows.slice(0, 10).map((r, i) => `${i + 1}. ${escapeHtml(r.name)} - ${r.score}`);
   const own = rows.findIndex((r) => String(r.id) === String(askerId));
   return [
-    "<b>Leaderboard</b>",
-    ...(lines.length ? lines : ["No points yet. Answer a quiz to start."]),
+    t(lang, "board.title"),
+    ...(lines.length ? lines : [t(lang, "board.empty")]),
     "",
-    own >= 0 ? `Your rank: ${own + 1} with ${rows[own].score} points` : "You are not on the board yet.",
+    own >= 0 ? t(lang, "board.you", { rank: own + 1, points: rows[own].score }) : t(lang, "board.none"),
   ].join("\n");
 }
 
@@ -4515,18 +5550,22 @@ async function closeChallenge(env, chatId, reason) {
   await saveSettings(env, chatId, { challenge: { title: "", deadline: "", startedAt: 0, reminded: false, participants: [] } });
 }
 
-async function gameCommand(message, env, args, settings) {
+async function gameCommand(message, env, args) {
   const chatId = message.chat.id;
   if (/^stop$/i.test(args)) {
-    if (env.STATE) await env.STATE.delete(`game:${chatId}`);
+    await storeDel(env, `game:${chatId}`);
     await tg.sendMessage(env, chatId, "Round stopped.", replyParams(message));
     return;
   }
-  const word = GAME_WORDS[Math.floor(Math.random() * GAME_WORDS.length)];
-  if (env.STATE) {
-    await env.STATE.put(`game:${chatId}`, JSON.stringify({ answer: word, expiresAt: Date.now() + 5 * 60000 }), { expirationTtl: 600 });
-  }
-  await tg.sendMessage(env, chatId, `Word round: unscramble this word and type it in the group.\n\n<b>${scramble(word).toUpperCase()}</b>\n\nFive minutes. First correct guess earns a point and a streak.`, { parse_mode: "HTML" });
+  const lang = await chatLang(env, chatId);
+  // The word to unscramble has to be a word in the chat's own language.
+  const bank = scrambleWords(lang);
+  const word = bank[Math.floor(Math.random() * bank.length)];
+  await storePut(env, `game:${chatId}`, { answer: word, expiresAt: Date.now() + 5 * 60000 }, 600);
+  await tg.sendMessage(env, chatId, t(lang, "scramble.start", { word: scramble(word).toUpperCase() }), {
+    parse_mode: "HTML",
+    reply_markup: playAgain("gm:word", [], lang),
+  });
 }
 
 async function checkGuess(env, chatId, message, text) {
@@ -4549,7 +5588,11 @@ async function checkGuess(env, chatId, message, text) {
   const streakKey = `st:${chatId}:${user.id}`;
   const streak = Number((await env.STATE.get(streakKey)) || 0) + 1;
   await env.STATE.put(streakKey, String(streak));
-  await tg.sendMessage(env, chatId, `${escapeHtml(displayName(user))} got it: <b>${escapeHtml(game.answer)}</b>. Streak: ${streak}.`, { parse_mode: "HTML" }).catch(() => {});
+  const wLang = await chatLang(env, chatId);
+  await tg.sendMessage(env, chatId, t(wLang, "scramble.win", { word: escapeHtml(game.answer), name: escapeHtml(displayName(user)), streak }), {
+    parse_mode: "HTML",
+    reply_markup: playAgain("gm:word", [], wLang),
+  }).catch(() => {});
   return true;
 }
 
@@ -4763,7 +5806,7 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:", "rb:", "pr:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -4788,6 +5831,28 @@ async function handleCallback(query, env) {
     return;
   }
 
+  if (data.startsWith("g2:a:")) {
+    const index = Number(data.slice(5));
+    const key = `g2:${chatId}:${messageId}`;
+    const entry = await storeGet(env, key);
+    const gLang = await chatLang(env, chatId);
+    if (!entry) {
+      await tg.answerCallbackQuery(env, query.id, g(gLang, "answer_no"));
+      return;
+    }
+    const chosen = (entry.options || [])[index];
+    const ok = String(chosen) === String(entry.answer);
+    await tg.answerCallbackQuery(env, query.id, ok ? `✅ ${g(gLang, "answer_ok")}` : `❌ ${g(gLang, "answer_no")}`);
+    if (!ok) return;
+    await storeDel(env, key);
+    const who = (query.from && (query.from.first_name || query.from.username)) || "";
+    await tg.sendMessage(env, chatId, `🎉 ${escapeHtml(who)}: ${g(gLang, "answer_ok")} \u2014 <b>${escapeHtml(String(entry.answer))}</b>`, {
+      parse_mode: "HTML",
+      reply_parameters: { message_id: messageId, allow_sending_without_reply: true },
+    }).catch(() => {});
+    return;
+  }
+
   if (data.startsWith("qz:")) {
     const index = Number(data.slice(3));
     const key = `qa:${chatId}:${messageId}`;
@@ -4797,23 +5862,24 @@ async function handleCallback(query, env) {
     } catch {
       entry = null;
     }
+    const qLang = await chatLang(env, chatId);
     if (!entry) {
-      await tg.answerCallbackQuery(env, query.id, "This quiz has closed.");
+      await tg.answerCallbackQuery(env, query.id, t(qLang, "quiz.closed"));
       return;
     }
     if (entry.winner) {
-      await tg.answerCallbackQuery(env, query.id, "Someone already answered first.");
+      await tg.answerCallbackQuery(env, query.id, t(qLang, "quiz.taken"));
       return;
     }
     if (index !== entry.correct) {
-      await tg.answerCallbackQuery(env, query.id, "Not quite, try again.");
+      await tg.answerCallbackQuery(env, query.id, t(qLang, "quiz.wrong"));
       return;
     }
     const user = query.from || {};
     entry.winner = user.id;
     if (env.STATE) await env.STATE.put(key, JSON.stringify(entry), { expirationTtl: 3600 });
     await addPoint(env, chatId, user.id, displayName(user));
-    await tg.answerCallbackQuery(env, query.id, "Correct! Point for you.");
+    await tg.answerCallbackQuery(env, query.id, t(qLang, "quiz.correct"));
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, `<b>Quiz</b>\n${escapeHtml(displayName(user))} answered first and earned a point.`, { parse_mode: "HTML" });
     }
@@ -4946,8 +6012,10 @@ async function handleCallback(query, env) {
     await tg.answerCallbackQuery(env, query.id, "Here is another.");
     const body = kind === "joke" ? pickFrom(JOKES) : pickFrom(MEMES);
     if (messageId) {
-      await editMessageSafe(env, chatId, messageId, escapeHtml(body), {
-        reply_markup: { inline_keyboard: [[{ text: kind === "joke" ? "Another joke" : "Another one", callback_data: `jk:${kind}` }]] },
+      const again = { text: kind === "joke" ? "Another joke" : "Another one", callback_data: `jk:${kind}` };
+      const row = kind === "joke" ? [again, { text: "🤖 AI joke", callback_data: "gm:aijoke" }] : [again];
+      await editMessageSafe(env, chatId, messageId, `😂 ${escapeHtml(body)}`, {
+        reply_markup: { inline_keyboard: [row] },
       });
     }
     return;
@@ -4963,7 +6031,7 @@ async function handleCallback(query, env) {
     const count = Math.min(100, Math.max(1, Number(parts[2]) || 50));
     const member = query.message.chat.type === "private" ? null : await getMember(env, chatId, userId, tg.getChatMember);
     if (query.message.chat.type !== "private" && !isAdminMember(member)) {
-      await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
+      await tg.answerCallbackQuery(env, query.id, t(await chatLang(env, chatId), "err.admins"));
       return;
     }
     await tg.answerCallbackQuery(env, query.id, "Clearing.");
@@ -5028,10 +6096,113 @@ async function handleCallback(query, env) {
     return;
   }
 
+  if (data === "st:post") {
+    const chatType = query.message.chat.type;
+    const statsMember = chatType === "private" ? null : await getMember(env, chatId, userId, tg.getChatMember);
+    if (chatType !== "private" && !isAdminMember(statsMember)) {
+      await tg.answerCallbackQuery(env, query.id, t(await chatLang(env, chatId), "err.admins"));
+      return;
+    }
+    await tg.answerCallbackQuery(env, query.id);
+    await tg.sendMessage(env, chatId, await statsText(env, chatId), { parse_mode: "HTML" });
+    return;
+  }
+
+  if (data.startsWith("gm:")) {
+    // The arcade is open to everyone, in a group and in her DM.
+    const action = data.slice(3);
+    const settings = await getSettings(env, chatId);
+    const lang = langOf(settings);
+    const voter = query.from || {};
+    const fake = {
+      chat: query.message.chat,
+      from: query.from,
+      message_id: query.message.message_id,
+      date: Math.floor(Date.now() / 1000),
+    };
+
+    if (action === "wyr:a" || action === "wyr:b") {
+      const side = action.slice(-1);
+      const key = `wyr:${chatId}:${messageId}`;
+      const tally = (await storeGet(env, key)) || { a: [], b: [], pair: null };
+      const list = Array.isArray(tally[side]) ? tally[side] : [];
+      if (!list.some((id) => String(id) === String(voter.id))) list.push(voter.id);
+      tally[side] = list;
+      await storePut(env, key, tally, 86400);
+      const yes = (tally.a || []).length;
+      const no = (tally.b || []).length;
+      await tg.answerCallbackQuery(env, query.id, `🅰️ ${yes} · 🅱️ ${no}`).catch(() => {});
+      if (messageId) {
+        const base = Array.isArray(tally.pair) && tally.pair.length === 2 ? wyrText(tally.pair, lang) : String(query.message.text || "");
+        await editMessageSafe(env, chatId, messageId, `${base}\n🅰️ ${yes} · 🅱️ ${no}`, {
+          parse_mode: "HTML",
+          reply_markup: wyrKeyboard(lang),
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    await tg.answerCallbackQuery(env, query.id).catch(() => {});
+
+    if (action === "menu") {
+      await sendGameMenu(env, chatId, lang);
+      return;
+    }
+    if (action === "dice") {
+      await tg.sendMessage(env, chatId, rollDiceText("2", lang), { parse_mode: "HTML", reply_markup: playAgain("gm:dice", [], lang) });
+      return;
+    }
+    if (action === "coin") {
+      await tg.sendMessage(env, chatId, coinText(lang), { reply_markup: playAgain("gm:coin", [], lang) });
+      return;
+    }
+    if (action === "ball") {
+      await tg.sendMessage(env, chatId, await eightBallText(env, chatId, "", lang), { parse_mode: "HTML", reply_markup: playAgain("gm:ball", [], lang) });
+      return;
+    }
+    if (action === "joke" || action === "aijoke") {
+      const row = [[{ text: `🤖 ${t(lang, "btn.aijoke")}`, callback_data: "gm:aijoke" }]];
+      const body =
+        action === "joke" && lang === "en"
+          ? `😂 ${escapeHtml(pickFrom(JOKES))}`
+          : await jokeText(env, chatId, settings, lang);
+      await tg.sendMessage(env, chatId, body, { parse_mode: "HTML", reply_markup: playAgain("gm:joke", row, lang) });
+      return;
+    }
+    if (action === "wyr") {
+      const pair = await wyrPair(env, chatId, lang);
+      const sent = await tg.sendMessage(env, chatId, wyrText(pair, lang), { parse_mode: "HTML", reply_markup: wyrKeyboard(lang) });
+      const sentId = firstMessageId(sent);
+      if (sentId) await storePut(env, `wyr:${chatId}:${sentId}`, { a: [], b: [], pair }, 86400);
+      return;
+    }
+    if (action === "guess") {
+      await startGuess(env, chatId, voter, lang);
+      return;
+    }
+    if (action === "board") {
+      await tg.sendMessage(env, chatId, await leaderboardText(env, chatId, voter.id, settings), { parse_mode: "HTML" });
+      return;
+    }
+    if (action === "quiz") {
+      await quizCommand(fake, env, "", settings);
+      return;
+    }
+    if (action === "aiquiz") {
+      await quizCommand(fake, env, "ai", settings);
+      return;
+    }
+    if (action === "word") {
+      await gameCommand(fake, env, "", settings);
+      return;
+    }
+    return;
+  }
+
   if (data.startsWith("pr:")) {
     const member = query.message.chat.type === "private" ? null : await getMember(env, chatId, userId, tg.getChatMember);
     if (query.message.chat.type !== "private" && !isAdminMember(member)) {
-      await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
+      await tg.answerCallbackQuery(env, query.id, t(await chatLang(env, chatId), "err.admins"));
       return;
     }
     if (data === "pr:no") {
@@ -5061,6 +6232,35 @@ async function handleCallback(query, env) {
     return;
   }
 
+  if (data === "lang:pick") {
+    const lang = await chatLang(env, chatId);
+    await tg.answerCallbackQuery(env, query.id);
+    if (messageId) {
+      await editMessageSafe(env, chatId, messageId, t(lang, "lang.choose"), {
+        reply_markup: { inline_keyboard: langKeyboard(lang) },
+      });
+    }
+    return;
+  }
+
+  if (data.startsWith("lg:")) {
+    const code = String(data.slice(3)).toLowerCase();
+    if (!isLang(code)) {
+      await tg.answerCallbackQuery(env, query.id);
+      return;
+    }
+    await saveSettings(env, chatId, { lang: code });
+    invalidateChatLang(chatId);
+    const meta = langMeta(code);
+    await tg.answerCallbackQuery(env, query.id, t(code, "lang.set", { lang: meta.native })).catch(() => {});
+    if (messageId) {
+      await editMessageSafe(env, chatId, messageId, t(code, "lang.set", { lang: `${meta.flag} ${meta.native}` }), {
+        reply_markup: { inline_keyboard: langKeyboard(code) },
+      });
+    }
+    return;
+  }
+
   if (data === "menu:close") {
     await tg.answerCallbackQuery(env, query.id);
     if (messageId) await tg.deleteMessage(env, chatId, messageId).catch(() => {});
@@ -5086,8 +6286,9 @@ async function handleCallback(query, env) {
 
   if (data.startsWith("menu:")) {
     const view = data.slice(5);
-    if (!admin) {
-      await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
+    // Games are for everyone; the rest of the menu stays admin-only.
+    if (!admin && view !== "games" && view !== "home") {
+      await tg.answerCallbackQuery(env, query.id, t(await chatLang(env, chatId), "err.admins"));
       return;
     }
     const settings = await getSettings(env, chatId);
@@ -5095,14 +6296,14 @@ async function handleCallback(query, env) {
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, menuText(view, settings), {
         parse_mode: "HTML",
-        reply_markup: { inline_keyboard: menuKeyboard(view, settings) },
+        reply_markup: { inline_keyboard: menuKeyboard(view, settings, admin) },
       });
     }
     return;
   }
 
   if (!admin) {
-    await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
+    await tg.answerCallbackQuery(env, query.id, t(await chatLang(env, chatId), "err.admins"));
     return;
   }
 

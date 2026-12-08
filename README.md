@@ -1,12 +1,14 @@
 # بوت المجموعات على تليجرام — Astraea
 
-بوت إدارة جروح تليجرام (Telegram) شغّال على Cloudflare Workers، من غير سيرفر ولا قاعدة بيانات خارجية. كل إعدادات كل جروب بتتخزن في KV، والردود كلها بالإنجليزي لأن الجروبات اللي بيخدمها إنجليزي.
+بوت إدارة جروح تليجرام (Telegram) شغّال على Cloudflare Workers، من غير سيرفر ولا قاعدة بيانات خارجية. كل إعدادات كل جروب بتتخزن في KV، والواجهة بعشر لغات (إنجليزي افتراضي) وكل جروب بيختار لغته.
 
 الشخصية: **Astraea**، بنت، لطيفة وخفيفة الدم، بتمزح من غير إسفاف، ومبتتكلمش مع حد بغرام ولا بتغلظ على حد. أوامر الإشراف (سبب، قاعدة، مدة) بتتكتب واضحة من غير هزار.
 
 - الرابط: `https://telegram-group-bot.m15868473.workers.dev`
 - الصحة: `GET /health`
 - التحقق من الصوت (للمالك): `GET /tts-check` مع هيدر `x-tts-key`
+- تجربة أمر على البوت الشغّال (للمالك): `GET /sim?cmd=points&chat=last` مع نفس الهيدر
+- `/tts-check` بياخد `lang=<code>` كمان، فتقدر تسمع أي لغة: `?lang=ar&format=voice&text=...`
 
 ---
 
@@ -39,7 +41,14 @@
 **المجتمع**
 - نقاط خبرة ومستويات، وأدوار تلقائية عند مستوى معين (`role add <level> <role>`).
 - ردود تلقائية (`filter add trigger | response`)، وملاحظات (`note save name | text`).
-- أفكار وألعاب: تخمين، تريفيا، حجر ورقة مقص، إلخ.
+- **أركيد أزرار** فيه إيموجي، اتنين في كل صف: 🎲 Dice · 🎯 Guess the number · 🔮 8-ball · 😂 Joke · 🤔 Would you rather · 🏆 Leaderboard، وتحتها 🧠 Quiz · 🪙 Coin flip · 🔤 Word scramble · ↩️ Back.
+- كل لعبة شغالة في الجروب **وفي الخاص**، والنقط بتتسجل لكل شات لوحده.
+- كل لعبة ردها سطر أو اتنين وبعدها `▶️ Again`، ومفيش لستة أوامر ولا رسالة طويلة.
+- Guess the number: البوت بيختار رقم من 1 لـ 100، وكل تخمين بيرد Higher/Lower مع عدّاد المحاولات (7).
+- Would you rather: اختيارين وزرار 🅰️/🅱️، والعدّ بيتحدّث على نفس الرسالة.
+- Joke: بنك نكت + زرار 🤖 AI joke بيولّد نكتة من موديل الذكاء، ولو الموديل وقع بيرجع للبنك.
+- نفس الألعاب بالكتابة كمان: `dice [عدد]` · `coin` · `ball [سؤال]` · `wyr` · `guess` · `scramble` · `joke`.
+- إعدادات الكويز والتحدي بس للأدمن (`quiz add`، `quiz daily`، `challenge set`)، وفي الخاص صاحب البوت هو الأدمن.
 
 **الصوت (Astraea بتتكلم)**
 - `say <text>`: البوت بيبعت الرسالة صوتيًا.
@@ -61,6 +70,8 @@
 ## الأوامر (English reference)
 
 Members: `help` `id` `rules` `report` `rank` `leaderboard` `balance` `daily` `work` `summary N` `transcribe` (reply to a voice note) `note <name>` `notes` `afk [reason]` `afk off` `notify on|off` (private chat only)
+
+Games (groups and her DM): `dice [count]` `coin` `flip` `ball [question]` `wyr` `guess` `scramble` `joke` `quiz` `leaderboard`
 
 Admins:
 | Command | What it does |
@@ -92,6 +103,22 @@ Admins:
 | `reply <msg id or t.me link> <text>` | Post his text as a reply to that message, in this chat only |
 | `settings export`, `settings import <json>` | Backup and restore |
 | `dashboard` | Group stats |
+| `quiz add <q> \| <right> \| <wrong> \| <wrong>`, `quiz daily HH:MM`, `quiz daily off` | Quiz bank and the daily question (setup only) |
+| `challenge set <title> \| <days>`, `challenge end` | Weekly challenge (setup only) |
+
+---
+
+## اللغات (عشر لغات)
+
+الأوامر والزرار والقوايم ورسايل الخطأ كلها مترجمة، واللغة بتتخزن لكل شات لوحده:
+
+`en` English · `ar` العربية · `es` Español · `fr` Français · `de` Deutsch · `pt` Português · `ru` Русский · `tr` Türkçe · `hi` हिन्दी · `id` Bahasa Indonesia
+
+- الاختيار: `/lang` أو `/language`، أو زرار 🌍 في القايمة. الافتراضي إنجليزي.
+- العربي بيمشي من اليمين للشمال، والبوت بيبعت الرسايل العربي من غير ما يقلب الأرقام أو الروابط.
+- ردود الذكاء الاصطناعي والكويز والنكتة والـ 8-ball و Would you rather كلهم بيتبعوا لغة الشات، والصوت المتولّد كمان.
+- ملفات الترجمة في `i18n.js`: `LANGS`، `STRINGS` (نفس المفاتيح في كل لغة)، `t(lang, key, vars)`.
+- لو مفتاح ناقص في لغة، بيرجع للإنجليزي بدل ما يطلع فراغ.
 
 ---
 
@@ -102,6 +129,8 @@ Admins:
 - للفويس بابل: بنطلب `encoding: opus` + `container: ogg`، وبنبعت بـ `sendVoice`. متأكد إنه بيشتغل: رد تليجرام بيرجع `voice.file_id`.
 - لو `sendVoice` رفض الملف، البوت بيولّد mp3 وبيبعت بـ `sendAudio` (ملف صوت عادي) وبيفضل يستخدم المسار ده بعد كده.
 - الطلبات بترجع `ReadableStream` مش JSON، فالاستدعاء بيتم بـ `returnRawResponse: true`.
+- **اللغات التانية (تسعة):** aura-2 إنجليزي بس، فبنتحوّل لـ Google `translate_tts` (من غير مفتاح، بيرجع mp3، بيتقسّم لمقاطع ≤190 حرف وبحد أقصى 6 مقاطع). اتأكدنا إنه شغّال من الـ Worker نفسه: `google-tts:ar` رجّع 30KB mp3، وتليجرام قبله كفويس بابل.
+- ملاحظة: `translate_tts` endpoint عام مش موثّق ومفيش له SLA، فلو وقع بنرجع لـ aura-2 بالإنجليزي ومعاها تنبيه في اللوج.
 - التكلفة: aura-2-en بحوالي 2,727 نيرون لكل 1000 حرف، يعني الجملة القصيرة بتاكل جزء بسيط من الحد المجاني اليومي. خلي `say` للأدمن بس والـ `tts auto` لما تحتاجه فعلًا.
 
 للتأكد إن الصوت شغال:
@@ -117,6 +146,38 @@ curl -H "x-tts-key: $TTS_CHECK_KEY" \
 curl -H "x-tts-key: $TTS_CHECK_KEY" \
   "https://telegram-group-bot.m15868473.workers.dev/tts-check?format=voice&chat_id=last&text=Voice%20check"
 ```
+
+ولتجربة أي أمر على النسخة الشغالة ومشاهدة رد تليجرام نفسه:
+
+```bash
+curl -H "x-tts-key: $TTS_CHECK_KEY" \
+  "https://telegram-group-bot.m15868473.workers.dev/sim?cmd=points&chat=last"
+```
+
+و`/sim` بياخد كمان:
+
+- `cb=<data>`: يشغّل زرار إنلاين زي `cb=menu:games` أو `cb=gm:dice`.
+- `dry=1`: ما يبعتش حاجة لحد، بيرجّع في `messages` نص اللي كان هيتبعت وزراره. ده اللي بنختبر بيه الألعاب على النسخة الشغالة من غير ما نزعج حد.
+- `as=<id>`: يتكلم باسم عضو معيّن.
+
+```bash
+curl -H "x-tts-key: $TTS_CHECK_KEY" \
+  "https://telegram-group-bot.m15868473.workers.dev/sim?cb=menu:games&dry=1&chat=-1001999999999"
+```
+
+---
+
+## أدوات سريعة (Tools)
+
+كلها شغالة للأعضاء في الجروب وفي الخاص، من غير أي مفتاح، ومترجمة للعشر لغات (النصوص في `i18n-tools.js`، والكود في `toolkit.js`).
+
+- **حساب وتحويل:** `calc 2^10+1` (دوال: sqrt, sin, cos, log, fact...)، `convert 10 km mi`، `convert 100 usd egp` (أسعار لحظية من open.er-api.com)، `timezone Cairo`.
+- **نصوص وبيانات:** `json {…}` (تنسيق وتحقق)، `base64 hello` و `base64 decode aGVsbG8=`، `pass 20` (باسورد قوي)، `color #ff8800` (HEX/RGB/HSL + باليت)، `qr <نص أو رابط>` (صورة QR).
+- **معلومات:** `define <كلمة>`، `synonym <كلمة>` (بفلتر كلمات مش مناسبة)، `wiki <موضوع>` (ويكيبيديا بلغة الشات)، `fact`، `quote`، `ip 8.8.8.8`، `rdap example.com`، `ping`، `status`.
+- **تنظيم:** `todo` · `todo add اشتري لبن` · `todo done 1` · `todo del 2` · `todo clear`، `timer 10m`، `pomodoro`.
+- **كتابة بالذكاء الاصطناعي** (رد على رسالة أو اكتب النص بعد الأمر): `summarize` · `rewrite` · `grammar` · `caption <موضوع>` · `hashtags <موضوع>` · `email <المطلوب>` · `prompt <برومبت>`.
+
+كل الخدمات المجانية اللي بيستخدمها البوت من غير مفاتيح: Wikipedia، dictionaryapi.dev، uselessfacts، zenquotes، ip-api، rdap.org، open.er-api.com، api.qrserver.com. مفيش أي حاجة بتتكلف فلوس.
 
 ---
 
@@ -152,7 +213,7 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook?url=https://<wo
 node local-test.mjs
 ```
 
-202 فحص محلي، من غير أي مفتاح حقيقي: سيرفر تليجرام وهمي، ونماذج الذكاء الاصطناعي متعمولة، ويوتيوب متعمول. بيغطي الإشراف، التصعيد، الكتم والمحظور، التطهير، بوابة القواعد، تصدير واسترجاع الإعدادات، الداشبورد، الصوت (فويس بابل ← ملف صوت)، وإشعارات الخاص بحدها الأقصى.
+280 فحص محلي، من غير أي مفتاح حقيقي: سيرفر تليجرام وهمي، ونماذج الذكاء الاصطناعي متعمولة، ويوتيوب متعمول، و Google TTS متعمول. بيغطي الإشراف، التصعيد، الكتم والمحظور، التطهير، بوابة القواعد، تصدير واسترجاع الإعدادات، الداشبورد، الصوت (فويس بابل ← ملف صوت)، وإشعارات الخاص بحدها الأقصى، والأركيد كله (الزرار، الرمية، التخمين، الـ 8-ball، النكتة، Would you rather، الترتيب، والكويز) في الجروب وفي الخاص، واللغات العشر (اختيار اللغة، تخزينها، رسايل وخطأ وزرار بالعربي، رمية بالعربي، الأمر بيتقال للموديل يجاوب بالعربي، والصوت العربي بيمشي على google-tts، والرجوع للإنجليزي)، والأدوات كلها (json، base64، الآلة الحاسبة، التحويل بالوحدات والعملات، التوقيت، المعنى والمرادفات، ويكيبيديا، المعلومة والاقتباس، الـ IP والدومين، الـ ping والحالة، الـ QR، قايمة المهام، المؤقت، والكتابة بالذكاء الاصطناعي).
 
 ---
 

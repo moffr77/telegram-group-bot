@@ -105,6 +105,7 @@ let ytVideos = [
 ];
 let geminiBehaviour = "ok"; // ok | down
 const aiCalls = [];
+const toolCalls = [];
 
 function jsonResponse(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
@@ -165,9 +166,83 @@ function installFetchMock(realFetch) {
       });
     }
 
+    // Node cannot open the Edge voice socket, so the local suite sees it as
+    // down and exercises the fallback path. The live check is /tts-check.
+    if (url.startsWith("https://speech.platform.bing.com")) {
+      aiCalls.push({ provider: "edge-tts", url });
+      return new Response("no upgrade here", { status: 400 });
+    }
+
+    if (url.startsWith("https://translate.google.com/translate_tts")) {
+      aiCalls.push({ provider: "google-tts", url });
+      return new Response(new Uint8Array(3000), { status: 200, headers: { "content-type": "audio/mpeg" } });
+    }
+
     if (url.startsWith("https://text.pollinations.ai") || url.startsWith("https://api.llm7.io")) {
       aiCalls.push({ provider: "keyless", url: url.split("?")[0] });
       return jsonResponse({ error: { message: "should not be needed" } }, 503);
+    }
+
+    // Free, keyless services behind the utility commands.
+    if (url.startsWith("https://api.dictionaryapi.dev")) {
+      toolCalls.push({ kind: "dictionary", url });
+      return jsonResponse([
+        {
+          word: "serendipity",
+          phonetic: "/serendipity/",
+          meanings: [
+            {
+              partOfSpeech: "noun",
+              definitions: [{ definition: "a happy accident", synonyms: ["chance", "luck"] }],
+              synonyms: ["fluke"],
+            },
+          ],
+        },
+      ]);
+    }
+
+    if (url.includes(".wikipedia.org/api/rest_v1/page/summary/")) {
+      toolCalls.push({ kind: "wiki", url });
+      return jsonResponse({
+        title: "Cairo",
+        extract: "Cairo is the capital of Egypt.",
+        content_urls: { desktop: { page: "https://en.wikipedia.org/wiki/Cairo" } },
+      });
+    }
+
+    if (url.startsWith("https://uselessfacts.jsph.pl")) {
+      toolCalls.push({ kind: "fact", url });
+      return jsonResponse({ text: "Honey never spoils." });
+    }
+
+    if (url.startsWith("https://zenquotes.io")) {
+      toolCalls.push({ kind: "quote", url });
+      return jsonResponse([{ q: "Stay hungry, stay foolish.", a: "Stewart Brand" }]);
+    }
+
+    if (url.startsWith("http://ip-api.com")) {
+      toolCalls.push({ kind: "ip", url });
+      return jsonResponse({ status: "success", query: "8.8.8.8", country: "United States", city: "Mountain View", isp: "Google LLC" });
+    }
+
+    if (url.startsWith("https://rdap.org/domain/")) {
+      toolCalls.push({ kind: "rdap", url });
+      return jsonResponse({
+        ldhName: "EXAMPLE.COM",
+        status: ["client transfer prohibited"],
+        events: [
+          { eventAction: "registration", eventDate: "1995-08-14T04:00:00Z" },
+          { eventAction: "expiration", eventDate: "2027-08-13T04:00:00Z" },
+        ],
+        entities: [
+          { roles: ["registrar"], vcardArray: ["vcard", [["fn", "text", "", "RESERVED-Internet Assigned Numbers Authority"]]] },
+        ],
+      });
+    }
+
+    if (url.startsWith("https://open.er-api.com")) {
+      toolCalls.push({ kind: "currency", url });
+      return jsonResponse({ result: "success", base_code: "USD", rates: { USD: 1, EGP: 50.5, EUR: 0.92 } });
     }
 
     return realFetch(input, init);
@@ -230,15 +305,22 @@ function msgIn(chat, text, opts = {}) {
 
 function makeKv() {
   const map = new Map();
+  // Counted so a test can say what one message really costs in KV operations.
+  const ops = { get: 0, put: 0, list: 0, delete: 0 };
   return {
     _map: map,
+    _ops: ops,
     async get(key) {
+      ops.get += 1;
       return map.has(key) ? map.get(key) : null;
     },
     async put(key, value) {
+      ops.put += 1;
+      (ops.keys || (ops.keys = [])).push(key);
       map.set(key, value);
     },
     async delete(key) {
+      ops.delete += 1;
       map.delete(key);
     },
     async list({ prefix = "" } = {}) {
@@ -512,7 +594,7 @@ if (!OFFLINE) {
 {
   calls.length = 0;
   await send(baseEnv, message("game", { from: { id: ADMIN_ID, first_name: "Admin" } }));
-  check("game posts a word round", lastText().includes("Word round"), lastText().slice(0, 60));
+  check("game posts a word round", lastText().includes("Unscramble"), lastText().slice(0, 60));
 
   calls.length = 0;
   await send(baseEnv, message("challenge set Write the docs | 7", { from: { id: ADMIN_ID, first_name: "Admin" } }));
@@ -1486,6 +1568,438 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
   await send(env, msgIn(GROUP3, "reply https://t.me/otherchat/77 nope", { from: ADMIN }));
   check("a link from another chat is refused in one line", lastText().includes("another chat"), lastText().slice(0, 70));
 }
+
+// 47. games work for members, setup stays admin-only
+{
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "quiz add Capital of France? | Paris | Rome | Cairo", { from: ADMIN }));
+  check("an admin can add a question", lastText().includes("bank has"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "quiz", { from: MEMBER }));
+  const poll = callsOf("sendPoll").pop() || callsOf("sendMessage").pop();
+  const pollText = String((poll && (poll.payload.question || poll.payload.text)) || "");
+  check("a member can start a quiz", Boolean(poll) && !pollText.includes("admins only"), pollText.slice(0, 80));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "quiz add Sneaky | a | b | c", { from: MEMBER }));
+  check("adding questions stays admin-only", lastText().includes("That part is for admins"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "points", { from: MEMBER }));
+  check("points answers for a member", lastText().length > 0 && !lastText().includes("admins only"), lastText().slice(0, 60));
+}
+
+// 48. the arcade: fun games for members, in a group and in her DM
+{
+  const dm = { id: PRIVATE_ID, type: "private", first_name: "Member" };
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "dice", { from: MEMBER }));
+  const roll = callsOf("sendMessage").pop();
+  check("dice rolls and offers another go", String(roll.payload.text).includes("🎲") && Boolean(roll.payload.reply_markup), String(roll.payload.text).slice(0, 40));
+  check("dice is one line plus a quip", String(roll.payload.text).split("\n").length === 2, String(roll.payload.text).slice(0, 50));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "dice 5", { from: MEMBER }));
+  check("dice takes a count", (lastText().match(/\+/g) || []).length === 4, lastText().slice(0, 40));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "coin", { from: MEMBER }));
+  check("coin flip answers in one line", /🪙 (Heads|Tails)/.test(lastText()) && lastText().split("\n").length === 1, lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(env, msgIn(dm, "ball", { from: MEMBER }));
+  check("the 8-ball works in her DM", lastText().includes("🔮"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-joke", from: { id: MEMBER_ID, first_name: "Member" }, data: "gm:joke", message: { message_id: 1100, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  const joke = callsOf("sendMessage").pop();
+  check("the joke button answers with a joke", String(joke.payload.text).startsWith("😂") && Boolean(joke.payload.reply_markup), String(joke.payload.text).slice(0, 40));
+
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-aijoke", from: { id: MEMBER_ID, first_name: "Member" }, data: "gm:aijoke", message: { message_id: 1101, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  check("the AI joke goes through the model chain", aiCalls.some((call) => call.provider === "groq") && lastText().startsWith("😂"), lastText().slice(0, 40));
+
+  // guess the number: read the secret out of KV, then miss once and win
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-guess", from: { id: MEMBER_ID, first_name: "Member" }, data: "gm:guess", message: { message_id: 1102, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  check("the guess game starts with the range and the tries", lastText().includes("1 and 100") && lastText().includes("7"), lastText().slice(0, 70));
+  const gnKey = `gn:${GROUP3_ID}:${MEMBER_ID}`;
+  const secret = JSON.parse(kv._map.get(gnKey) || "{}").secret;
+  check("the secret stays in KV, not in the message", Boolean(secret) && !lastText().includes(String(secret)), String(secret));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, String(secret === 1 ? 100 : 1), { from: MEMBER }));
+  check("a wrong guess says higher or lower and counts tries", /(Higher|Lower)/.test(lastText()) && lastText().includes("left"), lastText().slice(0, 40));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, String(secret), { from: MEMBER }));
+  check("the right guess wins and clears the round", lastText().includes(String(secret)) && !kv._map.has(gnKey), lastText().slice(0, 60));
+  check("a win puts a point on the board", Number(kv._map.get(`p:${GROUP3_ID}:${MEMBER_ID}`) || 0) >= 1, kv._map.get(`p:${GROUP3_ID}:${MEMBER_ID}`));
+
+  // would you rather: two options, then a vote tally on the same message
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-wyr", from: { id: MEMBER_ID, first_name: "Member" }, data: "gm:wyr", message: { message_id: 1103, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  const wyr = callsOf("sendMessage").pop();
+  const wyrRows = wyr.payload.reply_markup.inline_keyboard;
+  check("would you rather gives two options", String(wyr.payload.text).includes("🅰️") && String(wyr.payload.text).includes("🅱️") && wyrRows[0].length === 2, String(wyr.payload.text).slice(0, 60));
+  const wyrKey = [...kv._map.keys()].find((key) => key.startsWith(`wyr:${GROUP3_ID}:`));
+  const wyrMsgId = wyrKey ? Number(wyrKey.split(":").pop()) : 0;
+  check("the pair is remembered for the tally", Boolean(wyrKey), String(wyrKey));
+
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-wyr-a", from: { id: MEMBER_ID, first_name: "Member" }, data: "gm:wyr:a", message: { message_id: wyrMsgId, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  const tally = callsOf("editMessageText").pop();
+  check("a vote is counted on the message", Boolean(tally) && String(tally.payload.text).includes("🅰️ 1"), String(tally && tally.payload.text).slice(-20));
+  check("the tally keeps the two options", Boolean(tally) && String(tally.payload.text).includes("Would you rather"), String(tally && tally.payload.text).slice(0, 30));
+
+  // word scramble in her DM
+  calls.length = 0;
+  await send(env, msgIn(dm, "scramble", { from: MEMBER }));
+  const answer = JSON.parse(kv._map.get(`game:${PRIVATE_ID}`) || "{}").answer;
+  check("the scramble works in her DM", Boolean(answer) && lastText().includes("Unscramble"), lastText().slice(0, 50));
+  calls.length = 0;
+  await send(env, msgIn(dm, answer, { from: MEMBER }));
+  check("solving the scramble in the DM wins", lastText().includes(answer) && Boolean(callsOf("sendMessage").pop().payload.reply_markup), lastText().slice(0, 60));
+
+  // a quiz answer now registers: the right option is stored under the message id
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "quiz", { from: MEMBER }));
+  const quizKey = [...kv._map.keys()].filter((key) => key.startsWith(`qa:${GROUP3_ID}:`)).pop();
+  const quizMsgId = quizKey ? Number(quizKey.split(":").pop()) : 0;
+  const rightIndex = quizKey ? JSON.parse(kv._map.get(quizKey)).correct : -1;
+  check("a quiz stores the right answer for its buttons", Boolean(quizKey), String(quizKey));
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-quiz", from: { id: MEMBER_ID, first_name: "Member" }, data: `qz:${rightIndex}`, message: { message_id: quizMsgId, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  check("the right quiz button earns the point", callsOf("answerCallbackQuery").some((call) => String(call.payload.text).includes("Correct")), JSON.stringify(callsOf("answerCallbackQuery").map((call) => call.payload.text)));
+  check("the quiz message closes with the winner", callsOf("editMessageText").some((call) => String(call.payload.text).includes("answered first")), "edited");
+
+  // the arcade itself
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-menu-games", from: { id: MEMBER_ID, first_name: "Member" }, data: "menu:games", message: { message_id: 1104, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  const arcade = callsOf("editMessageText").pop();
+  const arcadeRows = arcade && arcade.payload.reply_markup ? arcade.payload.reply_markup.inline_keyboard : [];
+  const flat = arcadeRows.flat().map((button) => button.callback_data);
+  check("a member can open the arcade in a group", Boolean(arcade) && arcadeRows.length >= 5, `${arcadeRows.length} rows`);
+  check(
+    "the arcade has dice, guess, 8-ball, joke, would you rather and leaderboard",
+    ["gm:dice", "gm:guess", "gm:ball", "gm:joke", "gm:wyr", "gm:board"].every((id) => flat.includes(id)),
+    flat.join(",")
+  );
+  check("quiz sits behind its own button", flat.includes("gm:quiz") && flat[0] === "gm:dice", flat.slice(0, 2).join(","));
+  check("the arcade copy is one short line", String(arcade.payload.text).split("\n").length === 1 && String(arcade.payload.text).length < 40, String(arcade.payload.text));
+  check("the arcade has no command list", !String(arcade.payload.text).includes("/"), String(arcade.payload.text));
+
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "/start", { from: MEMBER }));
+  const memberMenu = callsOf("sendMessage").pop().payload.reply_markup.inline_keyboard;
+  const memberButtons = memberMenu.flat().map((button) => button.callback_data);
+  check("a member's start menu is games, help and close", memberButtons.includes("menu:games") && !memberButtons.includes("menu:settings"), memberButtons.join(","));
+
+  calls.length = 0;
+  await send(env, msgIn(dm, "/start", { from: MEMBER }));
+  check("the owner still gets the full menu in her DM", callsOf("sendMessage").pop().payload.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "menu:settings"), "settings button");
+
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-games-back", from: { id: MEMBER_ID, first_name: "Member" }, data: "gm:menu", message: { message_id: 1105, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  check("the Games button re-opens the arcade", String(callsOf("sendMessage").pop().payload.text).includes("Pick a game"), lastText().slice(0, 40));
+}
+
+// 49. ten languages: the picker, localized menus, games, errors and voice
+{
+  const dm = { id: PRIVATE_ID, type: "private", first_name: "Member" };
+
+  calls.length = 0;
+  await send(env, msgIn(dm, "/lang", { from: MEMBER }));
+  const picker = callsOf("sendMessage").pop();
+  const pickRows = picker.payload.reply_markup.inline_keyboard;
+  const pickIds = pickRows.flat().map((button) => button.callback_data);
+  check("the language picker offers ten languages", pickIds.filter((id) => id.startsWith("lg:")).length === 10, pickIds.join(","));
+  check("the picker ticks the current language", String(pickRows[0][0].text).startsWith("✅"), pickRows[0][0].text);
+  check("English is the default", JSON.parse(kv._map.get(`g:${PRIVATE_ID}`) || "{}").lang === undefined, "no lang stored yet");
+
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-lang", from: { id: MEMBER_ID, first_name: "Member" }, data: "lg:ar", message: { message_id: 1500, chat: dm } },
+  });
+  check("picking Arabic confirms in Arabic", callsOf("editMessageText").some((call) => String(call.payload.text).includes("اللغة")), "edited");
+  check("the language is stored for that chat", JSON.parse(kv._map.get(`g:${PRIVATE_ID}`) || "{}").lang === "ar", kv._map.get(`g:${PRIVATE_ID}`));
+
+  calls.length = 0;
+  await send(env, msgIn(dm, "/start", { from: MEMBER }));
+  const start = callsOf("sendMessage").pop();
+  check("/start answers in Arabic", String(start.payload.text).includes("بحافظ"), String(start.payload.text).slice(0, 40));
+  check("the menu buttons are Arabic", start.payload.reply_markup.inline_keyboard.flat().some((button) => button.text.includes("الألعاب")), "games button");
+  check("the menu has a language button", start.payload.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "lang:pick"), "lang button");
+
+  calls.length = 0;
+  await send(env, msgIn(dm, "dice", { from: MEMBER }));
+  check("a game answers in Arabic", lastText().startsWith("🎲") && !lastText().includes("dice"), lastText().slice(0, 40));
+
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-games-ar", from: { id: MEMBER_ID, first_name: "Member" }, data: "menu:games", message: { message_id: 1501, chat: dm } },
+  });
+  const arcadeAr = callsOf("editMessageText").pop();
+  check("the arcade is Arabic too", String(arcadeAr.payload.text).includes("لعبة"), String(arcadeAr.payload.text).slice(0, 40));
+
+  aiCalls.length = 0;
+  calls.length = 0;
+  await send(env, msgIn(dm, "ask what is the capital of France", { from: MEMBER }));
+  const askedBody = JSON.stringify((aiCalls.find((call) => call.provider === "groq") || {}).body || {});
+  check("the model is told to answer in Arabic", askedBody.includes("Answer in Arabic"), askedBody.slice(0, 60));
+
+  // a group switches language too, and the error lines follow
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-lang-group", from: { id: ADMIN_ID, first_name: "Admin" }, data: "lg:ar", message: { message_id: 1502, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  calls.length = 0;
+  await send(env, msgIn(GROUP3, "ban 4444", { from: MEMBER }));
+  check("an error line comes back in the chat's language", lastText().includes("للأدمن") && !lastText().includes("admins"), lastText().slice(0, 40));
+
+  // and the voice follows the language: the free translate voice, sent as audio
+  const langGroup = { id: -1006666666666, type: "supergroup", title: "Language Group" };
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-lang-4", from: { id: ADMIN_ID, first_name: "Admin" }, data: "lg:ar", message: { message_id: 1504, chat: langGroup } },
+  });
+  calls.length = 0;
+  await send(env, msgIn(langGroup, "tts on", { from: ADMIN }));
+  calls.length = 0;
+  aiCalls.length = 0;
+  await send(env, msgIn(langGroup, "say hello everyone", { from: ADMIN }));
+  check("an Arabic chat speaks through the translate voice", aiCalls.some((call) => call.provider === "google-tts"), "google tts call");
+  check(
+    "the translate voice goes out as a voice bubble",
+    callsOf("sendVoice").length >= 1 || callsOf("sendAudio").length >= 1,
+    `${callsOf("sendVoice").length} voice, ${callsOf("sendAudio").length} audio`
+  );
+
+  // back to English
+  calls.length = 0;
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-lang-en", from: { id: ADMIN_ID, first_name: "Admin" }, data: "lg:en", message: { message_id: 1503, chat: { id: GROUP3_ID, type: "supergroup" } } },
+  });
+  check("switching back to English works", JSON.parse(kv._map.get(`g:${GROUP3_ID}`) || "{}").lang === "en", kv._map.get(`g:${GROUP3_ID}`));
+}
+
+// 50. tools and writing helpers
+{
+  const toolsGroup = { id: -1001888888888, type: "supergroup", title: "Tools Group" };
+  const TOOL_USER = { id: 777001, is_bot: false, first_name: "Mona" };
+  const say = async (text) => {
+    calls.length = 0;
+    await send(env, msgIn(toolsGroup, text, { from: TOOL_USER }));
+    return lastText();
+  };
+
+  let out = await say('json {"a":1,"b":[2,3]}');
+  check("json pretty-prints valid input", out.includes('"a": 1') && out.includes("<pre>"), out.slice(0, 40));
+
+  out = await say("json {oops}");
+  check("json explains what is wrong", /Invalid JSON/i.test(out), out.slice(0, 50));
+
+  out = await say("base64 hello");
+  check("base64 encodes", out.includes("aGVsbG8="), out);
+
+  out = await say("base64 decode aGVsbG8=");
+  check("base64 decodes", out.includes("hello"), out);
+
+  out = await say("calc 2^10+1");
+  check("calc does powers", out.includes("1025"), out);
+
+  out = await say("calc sqrt(144)/2");
+  check("calc does functions", /=\s*6\b/.test(out), out);
+
+  out = await say("calc 5/0");
+  check("calc refuses a divide by zero", /read that/i.test(out), out);
+
+  out = await say("pass 24");
+  const pwBlock = (/<pre>([^<]*)<\/pre>/.exec(out) || [])[1] || "";
+  const pw = pwBlock.replace(/&amp;/g, "&");
+    check("pass makes a password of the asked length", /New password \(24 chars\)/.test(out) && pw.length === 24, `${pw.length} chars`);
+
+  out = await say("color #ff8800");
+  check("color reads hex", out.includes("#FF8800") && out.includes("255, 136, 0"), out.slice(0, 50));
+
+  out = await say("convert 10 km mi");
+  check("convert does units", /6\.21/.test(out), out);
+
+  out = await say("convert 100 usd egp");
+  check("convert does currency", out.includes("5050"), out);
+
+  out = await say("timezone Cairo");
+  check("timezone knows Cairo", out.includes("Africa/Cairo"), out);
+
+  out = await say("define serendipity");
+  check("define returns a definition", out.includes("serendipity") && out.includes("happy accident"), out.slice(0, 70));
+
+  out = await say("synonym serendipity");
+  check("synonym lists similar words", out.includes("chance"), out.slice(0, 70));
+
+  out = await say("wiki Cairo");
+  check("wiki returns a summary", out.includes("capital of Egypt") && out.includes("wikipedia.org"), out.slice(0, 70));
+
+  out = await say("fact");
+  check("fact sends a fact", out.includes("Honey never spoils"), out.slice(0, 50));
+
+  out = await say("quote");
+  check("quote sends a quote", out.includes("Stay hungry"), out.slice(0, 50));
+
+  out = await say("ip 8.8.8.8");
+  check("ip reports the address", out.includes("8.8.8.8") && out.includes("United States"), out.slice(0, 70));
+
+  out = await say("rdap example.com");
+  check("rdap reports the registrar and dates", out.includes("RESERVED") && out.includes("1995"), out.slice(0, 80));
+
+  out = await say("ping");
+  check("ping answers", /Pong/.test(out), out);
+
+  out = await say("status");
+  check("status answers", /Astraea/.test(out), out.slice(0, 30));
+
+  out = await say("qr https://example.com");
+  const qrPhoto = callsOf("sendPhoto")[0];
+  check(
+    "qr sends an image",
+    Boolean(qrPhoto) && String(qrPhoto.payload.photo).includes("api.qrserver.com"),
+    qrPhoto ? String(qrPhoto.payload.photo).slice(0, 46) : "no photo"
+  );
+
+  out = await say("todo add buy milk");
+  check("todo adds an item", /buy milk/.test(out), out.slice(0, 50));
+  out = await say("todo");
+  check("todo lists it back", /1\. ⬜ buy milk/.test(out), out);
+  out = await say("todo done 1");
+  check("todo marks it done", /✅ buy milk/.test(out), out.slice(0, 50));
+
+  out = await say("timer 10m");
+  check("timer confirms the minutes", /10 minutes/.test(out), out);
+  const remKeys = [...kv._map.keys()].filter((key) => key.startsWith(`rem:${toolsGroup.id}:`));
+  check("timer writes a due reminder", remKeys.length >= 1, `${remKeys.length} keys`);
+
+  aiCalls.length = 0;
+  out = await say("summarize The cat sat on the mat. It was a sunny day.");
+  const asked = JSON.stringify(aiCalls.map((call) => call.body || {}));
+  check("summarize asks the model to summarize", asked.includes("Summarize the text"), "model call");
+
+  await send(env, {
+    update_id: (updateId += 1),
+    callback_query: { id: "cb-tools-ar", from: { id: TOOL_USER.id, first_name: "Mona" }, data: "lg:ar", message: { message_id: 1900, chat: toolsGroup } },
+  });
+  out = await say("todo clear");
+  check("a tool answers in the chat language", /القايمة/.test(out), out);
+  out = await say("calc 7*6");
+  check("the calculator still works in Arabic", out.includes("42"), out);
+
+}
+
+  // ---- degrade path: a dead service is one short line, not a crash ----
+  {
+    const { runTool2 } = await import("./toolkit-media.js");
+    const { tt } = await import("./i18n-tools.js");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("api.telegram.org")) return realFetch(url);
+      throw new Error("service down");
+    };
+    try {
+      let threw = false;
+      try {
+        await runTool2("news", "egypt", { lang: "ar", env, chatId: -1001888888888 });
+      } catch {
+        threw = true;
+      }
+      check("a dead service does not crash the tool runner", !threw, threw ? "the call threw" : "returned");
+      const line = tt("ar", "fail");
+      check("the fail line exists in Arabic", typeof line === "string" && line.length > 4 && !/[A-Za-z]{4,}/.test(line), line);
+      const en = tt("en", "fail");
+      check("the fail line differs by language", en !== line, `${en} / ${line}`);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
+
+  // ---- cache: the second ask is a read, not another request ----
+  {
+    const { cacheBegin, cached, cacheStats, ttlFor } = await import("./cache.js");
+    const store = new Map();
+    const fakeEnv = {
+      STATE: {
+        async get(k) { return store.has(k) ? store.get(k) : null; },
+        async put(k, v) { store.set(k, v); },
+        async delete(k) { store.delete(k); },
+      },
+    };
+    cacheBegin(fakeEnv);
+    let calls = 0;
+    const url = "https://api.open-meteo.com/v1/forecast?probe=1";
+    const first = await cached(url, async () => { calls += 1; return { temp: 21 }; });
+    const second = await cached(url, async () => { calls += 1; return { temp: 99 }; });
+    check("cache: the first ask fetches", first.temp === 21 && calls === 1, `calls ${calls}`);
+    check("cache: the second ask is a read", second.temp === 21 && calls === 1, `calls ${calls}`);
+    check("cache: something was stored", store.size > 0, `${store.size} keys`);
+    check("cache: weather is kept 15 minutes", ttlFor("https://api.open-meteo.com/v1/forecast") === 900, String(ttlFor("https://api.open-meteo.com/v1/forecast")));
+    const huge = { rows: Array.from({ length: 2000 }, (_, i) => `row ${i}`) };
+    await cached("https://api.github.com/huge", async () => huge);
+    const storedBig = [...store.keys()].some((k) => k !== "cache:day" && String(store.get(k)).includes("row 1999"));
+    check("cache: an answer over 8 KB is not stored", !storedBig, "big answer skipped");
+    const before = cacheStats().hit;
+    await cached(url, async () => ({ temp: 1 }));
+    check("cache: a hit is counted", cacheStats().hit > before, `hits ${cacheStats().hit}`);
+    const errUrl = "https://api.github.com/boom";
+    let threw = false;
+    try { await cached(errUrl, async () => { throw new Error("upstream down"); }); } catch { threw = true; }
+    check("cache: a failed fetch still fails loudly", threw, "error reached the caller");
+    cacheBegin(null);
+  }
+
+  // ---- what one ordinary message costs in KV operations ----
+  {
+    const before = { ...kv._ops };
+    const plain = 20;
+    for (let i = 0; i < plain; i += 1) await send(env, msgIn(GROUP, `just chatting here ${i}`, { from: MEMBER }));
+    const writes = kv._ops.put - before.put;
+    const reads = kv._ops.get - before.get;
+    const lists = kv._ops.list - before.list;
+    check(`an ordinary message costs at most a fifth of a KV write (${plain} messages)`, writes <= plain / 5, `${writes} writes, ${reads} reads, ${lists} lists`);
+    const b2 = { ...kv._ops };
+    await send(env, msgIn(GROUP, "daily", { from: MEMBER }));
+    const dailyWrites = kv._ops.put - b2.put;
+    check("a command that changes state writes once", dailyWrites <= 1, `${dailyWrites} writes`);
+    console.log(`   KV per ${plain} plain messages: ${writes} writes, ${reads} reads, ${lists} lists`);
+  }
 
 server.close();
 const failed = results.filter((r) => !r.ok);

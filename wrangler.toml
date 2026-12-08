@@ -16,10 +16,7 @@ SHOW_DIAGNOSTICS = "0"
 #   npx wrangler kv namespace create STATE
 #
 # then paste the printed id here and uncomment:
-#
-# [[kv_namespaces]]
-# binding = "STATE"
-# id = "<KV_NAMESPACE_ID>"
+
 
 # --- Cloudflare Workers AI: text to speech (and a keyless chat route) --------
 # The `say`, `tts`, and `voice every` features need this binding. Free tier.

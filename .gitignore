@@ -3,3 +3,4 @@ node_modules/
 .dev.vars
 .env
 *.log
+i18n-cache.json
