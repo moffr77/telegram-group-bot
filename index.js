@@ -51,6 +51,7 @@ import { FLAGS, LOGOS, g, mathProblem, maskWord, pick, words } from "./games2.js
 import { dmsToDeg, pdfToText, readExif } from "./extract.js";
 import { PDF_ANSWER_PROMPT } from "./prompts.js";
 import { tt } from "./i18n-tools.js";
+import { voiceClip, voiceClipCount } from "./voice.js";
 import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
 import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
 
@@ -280,6 +281,56 @@ export default {
           }
         }
         return new Response(JSON.stringify({ results }, null, 2), { headers: { "content-type": "application/json" } });
+      }
+      const wantedClip = url.searchParams.get("clip");
+      if (wantedClip) {
+        // Pre-rendered clip probe: prove the KV bundle serves, and with a chat
+        // id that Telegram actually plays the bytes.
+        const clipLang = wantedClip === "1" ? "en" : wantedClip;
+        const clip = await voiceClip(env, clipLang, url.searchParams.get("text") || "");
+        if (!clip) {
+          return json({ ok: false, path: "clip", lang: clipLang, found: false, clips_in_pack: voiceClipCount(clipLang) }, 404);
+        }
+        let target = url.searchParams.get("chat_id") || "";
+        if (target === "last") {
+          const known = await kvList(env, "chat:");
+          target = known.length ? known[known.length - 1].slice("chat:".length) : "";
+        }
+        if (!target) {
+          return new Response(clip.bytes, {
+            headers: { "content-type": "audio/ogg", "x-voice-path": "clip", "x-voice-lang": clipLang, "x-voice-hash": clip.hash },
+          });
+        }
+        try {
+          const sent = await tg.sendVoice(env, target, clip.bytes, {
+            filename: "astraea.ogg",
+            mimeType: "audio/ogg",
+            caption: url.searchParams.get("caption") || undefined,
+          });
+          return json({
+            ok: true,
+            path: "clip",
+            lang: clipLang,
+            hash: clip.hash,
+            bytes: clip.bytes.length,
+            sent_to: target,
+            message_id: sent && sent.message_id,
+            duration: sent && sent.voice && sent.voice.duration,
+          });
+        } catch (err) {
+          return json(
+            {
+              ok: false,
+              path: "clip",
+              lang: clipLang,
+              hash: clip.hash,
+              bytes: clip.bytes.length,
+              sent_to: target,
+              error: String((err && err.body) || (err && err.message) || "").slice(0, 300),
+            },
+            502,
+          );
+        }
       }
       try {
         const speaker = url.searchParams.get("speaker") || undefined;
@@ -3292,6 +3343,33 @@ async function toggleCommand(message, env, args, settings, section, label) {
 async function sendTts(env, chatId, text, options = {}) {
   const lang = options.lang || "en";
   const caption = options.caption;
+  // A pre-rendered clip first: free, instant, and a natural voice.
+  try {
+    const clip = await voiceClip(env, lang, text);
+    if (clip) {
+      try {
+        await tg.sendVoice(env, chatId, clip.bytes, {
+          filename: "astraea.ogg",
+          mimeType: "audio/ogg",
+          caption,
+          replyTo: options.replyTo,
+        });
+        console.log(JSON.stringify({ evt: "tts.served", path: "clip", lang, hash: clip.hash, bytes: clip.bytes.length }));
+        return "clip";
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            evt: "tts.clip_failed",
+            lang,
+            hash: clip.hash,
+            error: String((err && err.body) || (err && err.message) || "").slice(0, 160),
+          }),
+        );
+      }
+    }
+  } catch (err) {
+    console.error(JSON.stringify({ evt: "tts.clip_error", error: String((err && err.message) || err).slice(0, 160) }));
+  }
   let audio = null;
   try {
     audio = await synthesize(env, { text, format: "voice", speaker: options.speaker, lang });
@@ -3308,7 +3386,7 @@ async function sendTts(env, chatId, text, options = {}) {
       caption,
       replyTo: options.replyTo,
     });
-    console.log(`tts ${audio.model} -> voice (${audio.bytes.length} bytes)`);
+    console.log(JSON.stringify({ evt: "tts.served", path: "live", lang, model: audio.model, bytes: audio.bytes.length }));
     return "voice";
   } catch (err) {
     console.error("sendVoice refused the audio", String((err && err.body) || (err && err.message) || "").slice(0, 160));

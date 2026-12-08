@@ -4,3 +4,4 @@ node_modules/
 .env
 *.log
 i18n-cache.json
+__pycache__/

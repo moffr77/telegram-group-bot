@@ -54,6 +54,10 @@ export function isDataToken(raw) {
 // copy.
 // An address, a path or a model id is data, never a line to translate.
 const EMAIL_LIKE = /@[\w.-]+\.[a-z]{2,}/i;
+// A log event id ("tts.served") and a custom HTTP header ("x-voice-path") are
+// plumbing, never copy someone reads.
+const LOG_EVENT = /^[a-z][a-z0-9]*(\.[a-z0-9_]+)+$/;
+const HTTP_HEADER = /^x-[a-z0-9-]+$/i;
 const PATH_LIKE = /^[a-z0-9@][\w./-]*\/[\w./-]+$/i;
 
 export function needsTranslation(text, loose = false) {
@@ -65,6 +69,7 @@ export function needsTranslation(text, loose = false) {
   if (!/[A-Za-z]{2}/.test(raw)) return false;
   if (EMAIL_LIKE.test(raw)) return false;
   if (PATH_LIKE.test(raw.trim())) return false;
+  if (LOG_EVENT.test(raw) || HTTP_HEADER.test(raw)) return false;
   if (NON_LATIN.test(raw)) return false;
   // Pipe-separated data blobs (the periodic table) are content, not copy.
   if ((raw.match(/\|/g) || []).length >= 4) return false;
