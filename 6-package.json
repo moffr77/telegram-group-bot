@@ -1,0 +1,17 @@
+{
+  "name": "telegram-free-ai-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram bot on free, keyless open-model routes, running as a Cloudflare Worker",
+  "main": "index.js",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail",
+    "test": "node local-test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

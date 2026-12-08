@@ -1,0 +1,33 @@
+name = "telegram-free-ai-bot"
+main = "index.js"
+compatibility_date = "2026-12-08"
+workers_dev = true
+
+[vars]
+DEFAULT_MODEL = "auto"
+MAX_HISTORY_MESSAGES = "8"
+# Set to "1" to append provider errors under the failure message.
+SHOW_DIAGNOSTICS = "0"
+
+# --- Optional: keep per-chat history and the chosen model in KV ---------------
+# Without it the bot still works; history lives in the isolate's memory and is
+# lost whenever the Worker restarts.
+#
+#   npx wrangler kv namespace create STATE
+#
+# then paste the printed id here and uncomment:
+#
+# [[kv_namespaces]]
+# binding = "STATE"
+# id = "<KV_NAMESPACE_ID>"
+
+# --- Optional: Cloudflare Workers AI as a fourth, keyless route ---------------
+# Open models (Llama 3.3 70B and others) billed to this Cloudflare account's
+# free daily allocation. Uncomment to enable; the bot picks it up automatically.
+#
+# [ai]
+# binding = "AI"
+
+# Secrets are never written here. Set them with:
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
