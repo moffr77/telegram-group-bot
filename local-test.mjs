@@ -397,6 +397,30 @@ if (!OFFLINE) {
   check("plain sentence is not a command", callsOf("banChatMember").length === 0 && callsOf("restrictChatMember").length === 0, "no moderation call");
 }
 
+// 18. games and challenges
+{
+  calls.length = 0;
+  await send(baseEnv, message("game", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("game posts a word round", lastText().includes("Word round"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("challenge set Write the docs | 7", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const ch = callsOf("sendMessage").pop();
+  check("challenge posts with a Join button", Boolean(ch && ch.payload.reply_markup && ch.payload.reply_markup.inline_keyboard), (ch && ch.payload.text || "").slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("challenge", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("challenge status answers", lastText().includes("Ends:"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("points reset weekly on", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("weekly reset toggles", lastText().includes("every Monday"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("game stop", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("game stop replies", lastText().includes("Round stopped"), lastText().slice(0, 60));
+}
+
 server.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
