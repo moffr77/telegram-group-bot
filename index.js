@@ -36,28 +36,123 @@ import {
 import { ask, summarize } from "./ai.js";
 
 const HELP_TEXT = [
-  "أوامر الأعضاء:",
-  "/ask سؤالك — أسأل الذكاء الاصطناعي",
-  "/summary — ملخص آخر 100 رسالة (للأدمن)",
-  "/id — رقم الجروب ورقمك",
-  "/help — الرسالة دي",
+  "Member commands:",
+  "/ask your question - ask the AI",
+  "/summary - summary of the last 100 messages (admins)",
+  "/id - this group's id and yours",
+  "/help - this message",
   "",
-  "أوامر الأدمن:",
+  "Admin commands:",
   "/ban /kick /mute /unmute /warn /warns /resetwarns",
-  "/pin /del — بالرد على الرسالة",
-  "/settings — إعدادات الجروب",
-  "/welcome on|off — رسالة الترحيب",
-  "/setwelcome النص — تعديل رسالة الترحيب",
-  "/antilink on|off — منع اللينكات",
-  "/allow example.com — استثناء دومين",
-  "/antispam on|off — منع السبام",
-  "/setflood 6 10 — عدد الرسايل في كام ثانية",
-  "/addword كلمة — كلمة ممنوعة",
-  "/words — الكلمات الممنوعة",
+  "/pin /del - reply to the message",
+  "/settings - group settings",
+  "/welcome on|off - welcome message",
+  "/setwelcome text - edit the welcome message",
+  "/antilink on|off - block links",
+  "/allow example.com - allow a domain",
+  "/antispam on|off - block spam",
+  "/setflood 6 10 - messages per seconds",
+  "/addword word - add a banned word",
+  "/words - banned words",
   "/setlimits mute=3 ban=5 minutes=60",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
+
+const START_TEXT = [
+  "<b>Group Manager</b>",
+  "",
+  "I keep this group tidy and answer questions with open-source AI.",
+  "",
+  "- Welcome messages for new members",
+  "- Anti-spam and anti-link: warn, then mute, then ban",
+  "- Admin tools: /ban /mute /warn /kick /pin /del",
+  "- AI: /ask, /summary, and replies when I am mentioned",
+  "",
+  "Tap a button to see more.",
+].join("\n");
+
+const MENU_KEYBOARD = [
+  [
+    { text: "Settings", callback_data: "menu:settings" },
+    { text: "Moderation", callback_data: "menu:moderation" },
+  ],
+  [
+    { text: "AI", callback_data: "menu:ai" },
+    { text: "Help", callback_data: "menu:help" },
+  ],
+  [{ text: "Close", callback_data: "menu:close" }],
+];
+
+function menuText(view, settings) {
+  if (view === "settings") return settingsText(settings);
+  if (view === "moderation") {
+    return [
+      "<b>Moderation</b>",
+      "",
+      "/antilink on|off - block links",
+      "/allow example.com - allow a domain",
+      "/unallow example.com - remove a domain",
+      "/antispam on|off - block spam",
+      "/setflood 6 10 - messages per seconds",
+      "/addword word - add a banned word",
+      "/delword word - remove a banned word",
+      "/words - list banned words",
+      "/setlimits mute=3 ban=5 minutes=60",
+      "",
+      "/warn /warns /resetwarns /mute /unmute /ban /unban /kick /pin /del",
+    ].join("\n");
+  }
+  if (view === "ai") {
+    return [
+      "<b>AI</b>",
+      "",
+      `Replies: ${settings.ai.enabled ? "on" : "off"}`,
+      `Model: ${settings.ai.provider || "auto"}`,
+      "",
+      "/ask your question",
+      "/summary - last 100 messages (admins)",
+      "/model auto|groq|gemini",
+      "/ai on|off",
+      "",
+      "Chain: Groq, then Gemini, then keyless fallback.",
+    ].join("\n");
+  }
+  return START_TEXT;
+}
+
+function menuKeyboard(view, settings) {
+  if (view === "settings") {
+    return [
+      [
+        { text: `${settings.welcome.enabled ? "✅" : "❌"} Welcome`, callback_data: "set:welcome" },
+        { text: `${settings.antilink.enabled ? "✅" : "❌"} Anti-link`, callback_data: "set:antilink" },
+      ],
+      [
+        { text: `${settings.antispam.enabled ? "✅" : "❌"} Anti-spam`, callback_data: "set:antispam" },
+        { text: `${settings.ai.enabled ? "✅" : "❌"} AI`, callback_data: "set:ai" },
+      ],
+      [{ text: "Back", callback_data: "menu:home" }],
+    ];
+  }
+  if (view === "moderation") {
+    return [
+      [
+        { text: `${settings.antilink.enabled ? "✅" : "❌"} Anti-link`, callback_data: "set:antilink" },
+        { text: `${settings.antispam.enabled ? "✅" : "❌"} Anti-spam`, callback_data: "set:antispam" },
+      ],
+      [{ text: "Back", callback_data: "menu:home" }],
+    ];
+  }
+  if (view === "ai") {
+    return [
+      [{ text: `${settings.ai.enabled ? "✅" : "❌"} AI replies`, callback_data: "set:ai" }],
+      [{ text: "Back", callback_data: "menu:home" }],
+    ];
+  }
+  return MENU_KEYBOARD;
+}
+
 
 let botCache = null;
 async function botInfo(env) {
@@ -137,7 +232,7 @@ async function warnRights(env, chatId) {
     .sendMessage(
       env,
       chatId,
-      "مش قادر أنفذ: محتاج أكون أدمن في الجروب بصلاحيات الحذف والحظر والكتم."
+      "I can't do that: I need to be an admin with delete, ban and mute rights."
     )
     .catch(() => {});
 }
@@ -195,7 +290,7 @@ async function onJoin(message, env) {
     if (member.is_bot) continue;
     const rendered = String(settings.welcome.text)
       .replaceAll("{name}", displayName(member))
-      .replaceAll("{chat}", chat.title || "الجروب")
+      .replaceAll("{chat}", chat.title || "this group")
       .replaceAll("{id}", String(member.id))
       .replaceAll("{count}", count);
 
@@ -228,19 +323,19 @@ async function moderate(message, env) {
   if (settings.antilink.enabled) {
     const links = extractLinks(message);
     const blocked = links.filter((link) => !isAllowedHost(link, settings.antilink.allowDomains));
-    if (blocked.length) reason = `ممنوع تبعت لينك (${escapeHtml(blocked[0].slice(0, 60))})`;
+    if (blocked.length) reason = `Links are not allowed here (${escapeHtml(blocked[0].slice(0, 60))})`;
   }
 
   if (!reason && settings.antispam.enabled) {
     const banned = findBannedWord(text, settings.antispam.bannedWords);
-    if (banned) reason = `كلمة ممنوعة: ${escapeHtml(banned)}`;
+    if (banned) reason = `Banned word: ${escapeHtml(banned)}`;
     if (!reason && settings.antispam.blockForwards && message.forward_origin) {
-      reason = "ممنوع تعيد توجيه رسايل من قنوات";
+      reason = "Forwarding from channels is not allowed";
     }
     if (!reason) {
       const hits = noteMessageForFlood(chatId, from.id, settings.antispam.floodSeconds);
       if (hits > Number(settings.antispam.floodMessages)) {
-        reason = `بتبعت رسايل كتير بسرعة (${hits} في ${settings.antispam.floodSeconds} ثانية)`;
+        reason = `Too many messages too fast (${hits} in ${settings.antispam.floodSeconds}s)`;
       }
     }
   }
@@ -295,12 +390,12 @@ async function safeAI(env, chatId, call) {
     if (err instanceof AllProvidersFailed) {
       const diag = env.SHOW_DIAGNOSTICS === "1" ? `\n\n${describeAttempts(err.attempts)}` : "";
       await tg
-        .sendMessage(env, chatId, `الموديلات مش متاحة دلوقتي، جرّب بعد دقيقة.${diag}`)
+        .sendMessage(env, chatId, `The AI models are unavailable right now. Try again in a minute.${diag}`)
         .catch(() => {});
       return null;
     }
     console.error("ai call failed", err && err.stack ? err.stack : err);
-    await tg.sendMessage(env, chatId, "حصل خطأ غير متوقع وأنا بجهز الرد. جرّب تاني.").catch(() => {});
+    await tg.sendMessage(env, chatId, "Something went wrong while preparing the reply. Please try again.").catch(() => {});
     return null;
   }
 }
@@ -329,7 +424,7 @@ async function maybeAnswerMention(message, env, text) {
   const wait = cooling(`ai:${message.chat.id}:${message.from.id}`, 4000);
   if (wait) return;
 
-  const question = (handle ? text.replace(new RegExp(handle, "gi"), "") : text).trim() || "قول أهلاً وقولي أقدر أساعدك في إيه.";
+  const question = (handle ? text.replace(new RegExp(handle, "gi"), "") : text).trim() || "Say hi and tell me what you need.";
   const entries = await readLog(env, message.chat.id, 10);
   const result = await safeAI(env, chatId, () =>
     ask(env, { question, entries, preferred: settings.ai.provider })
@@ -377,7 +472,15 @@ async function onCommand(message, env, text) {
   const { name, args } = parsed;
   const isGroup = message.chat.type === "group" || message.chat.type === "supergroup";
 
-  if (name === "start" || name === "help") {
+  if (name === "start") {
+    await tg.sendMessage(env, chatId, START_TEXT, {
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: MENU_KEYBOARD },
+    });
+    return;
+  }
+
+  if (name === "help") {
     await tg.sendMessage(env, chatId, HELP_TEXT, replyParams(message));
     return;
   }
@@ -386,7 +489,7 @@ async function onCommand(message, env, text) {
     await tg.sendMessage(
       env,
       chatId,
-      `الجروب: ${chatId}\nحسابك: ${message.from.id}${message.from.username ? ` (@${message.from.username})` : ""}`,
+      `Group: ${chatId}\nYou: ${message.from.id}${message.from.username ? ` (@${message.from.username})` : ""}`,
       replyParams(message)
     );
     return;
@@ -394,17 +497,17 @@ async function onCommand(message, env, text) {
 
   if (name === "ask") {
     if (!args) {
-      await tg.sendMessage(env, chatId, "اكتب سؤالك بعد الأمر: /ask يعني إيه DNS؟", replyParams(message));
+      await tg.sendMessage(env, chatId, "Type your question after the command, e.g. /ask what is DNS?", replyParams(message));
       return;
     }
     const wait = cooling(`ask:${chatId}:${message.from.id}`, 5000);
     if (wait) {
-      await tg.sendMessage(env, chatId, `استنى ${wait} ثانية قبل سؤال تاني.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `Wait ${wait}s before asking again.`, replyParams(message));
       return;
     }
     const settings = await getSettings(env, chatId);
     if (!settings.ai.enabled) {
-      await tg.sendMessage(env, chatId, "الذكاء الاصطناعي مقفول في الجروب ده.", replyParams(message));
+      await tg.sendMessage(env, chatId, "AI is turned off in this group.", replyParams(message));
       return;
     }
     const entries = await readLog(env, chatId, 10);
@@ -417,17 +520,17 @@ async function onCommand(message, env, text) {
 
   if (name === "summary") {
     if (!(await requireAdmin(message, env))) {
-      await tg.sendMessage(env, chatId, "الأمر ده للأدمن بس.", replyParams(message));
+      await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
       return;
     }
     const wait = cooling(`summary:${chatId}`, 60000);
     if (wait) {
-      await tg.sendMessage(env, chatId, `الملخص اتعمل قريب، استنى ${wait} ثانية.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `A summary was just made. Wait ${wait}s.`, replyParams(message));
       return;
     }
     const entries = await readLog(env, chatId, 100);
     if (entries.length < 3) {
-      await tg.sendMessage(env, chatId, "مفيش رسايل كفاية ألخصها لسه.", replyParams(message));
+      await tg.sendMessage(env, chatId, "Not enough messages to summarize yet.", replyParams(message));
       return;
     }
     const settings = await getSettings(env, chatId);
@@ -435,7 +538,7 @@ async function onCommand(message, env, text) {
       summarize(env, { entries, preferred: settings.ai.provider })
     );
     if (result) {
-      await tg.sendMessage(env, chatId, `ملخص آخر ${entries.length} رسالة:\n\n${result.text}`, replyParams(message)).catch(() => {});
+      await tg.sendMessage(env, chatId, `Summary of the last ${entries.length} messages:\n\n${result.text}`, replyParams(message)).catch(() => {});
     }
     return;
   }
@@ -468,15 +571,15 @@ async function onCommand(message, env, text) {
     "model",
   ]);
   if (!adminCommands.has(name)) {
-    await tg.sendMessage(env, chatId, "الأمر مش معروف. اكتب /help.", replyParams(message));
+    await tg.sendMessage(env, chatId, "Unknown command. Type /help.", replyParams(message));
     return;
   }
   if (!isGroup) {
-    await tg.sendMessage(env, chatId, "الأوامر دي بتشتغل جوه الجروبات بس.", replyParams(message));
+    await tg.sendMessage(env, chatId, "These commands only work inside groups.", replyParams(message));
     return;
   }
   if (!(await requireAdmin(message, env))) {
-    await tg.sendMessage(env, chatId, "الأمر ده للأدمن بس.", replyParams(message));
+    await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
     return;
   }
 
@@ -490,12 +593,12 @@ async function onCommand(message, env, text) {
         reply_markup: {
           inline_keyboard: [
             [
-              { text: `${settings.welcome.enabled ? "✅" : "❌"} ترحيب`, callback_data: "set:welcome" },
-              { text: `${settings.antilink.enabled ? "✅" : "❌"} لينكات`, callback_data: "set:antilink" },
+              { text: `${settings.welcome.enabled ? "✅" : "❌"} Welcome`, callback_data: "set:welcome" },
+              { text: `${settings.antilink.enabled ? "✅" : "❌"} Anti-link`, callback_data: "set:antilink" },
             ],
             [
-              { text: `${settings.antispam.enabled ? "✅" : "❌"} سبام`, callback_data: "set:antispam" },
-              { text: `${settings.ai.enabled ? "✅" : "❌"} ذكاء اصطناعي`, callback_data: "set:ai" },
+              { text: `${settings.antispam.enabled ? "✅" : "❌"} Anti-spam`, callback_data: "set:antispam" },
+              { text: `${settings.ai.enabled ? "✅" : "❌"} AI`, callback_data: "set:ai" },
             ],
           ],
         },
@@ -503,88 +606,88 @@ async function onCommand(message, env, text) {
       return;
     }
     case "welcome": {
-      const on = args.toLowerCase() === "on" || args === "تشغيل";
-      const off = args.toLowerCase() === "off" || args === "ايقاف" || args === "إيقاف";
+      const on = args.toLowerCase() === "on";
+      const off = args.toLowerCase() === "off";
       if (!on && !off) {
         await tg.sendMessage(
           env,
           chatId,
-          `الترحيب: ${settings.welcome.enabled ? "مفتوح" : "مقفول"}\n\nالنص الحالي:\n${settings.welcome.text}\n\nالمتغيرات: ${WELCOME_PLACEHOLDERS}`,
+          `Welcome message: ${settings.welcome.enabled ? "on" : "off"}\n\nCurrent text:\n${settings.welcome.text}\n\nPlaceholders: ${WELCOME_PLACEHOLDERS}`,
           replyParams(message)
         );
         return;
       }
       await saveSettings(env, chatId, { welcome: { enabled: on } });
-      await tg.sendMessage(env, chatId, on ? "الترحيب اتفتح." : "الترحيب اتقفل.", replyParams(message));
+      await tg.sendMessage(env, chatId, on ? "Welcome message enabled." : "Welcome message disabled.", replyParams(message));
       return;
     }
     case "setwelcome": {
       if (!args) {
-        await tg.sendMessage(env, chatId, `اكتب النص بعد الأمر. المتغيرات: ${WELCOME_PLACEHOLDERS}`, replyParams(message));
+        await tg.sendMessage(env, chatId, `Type the text after the command. Placeholders: ${WELCOME_PLACEHOLDERS}`, replyParams(message));
         return;
       }
       await saveSettings(env, chatId, { welcome: { text: args.slice(0, 800), enabled: true } });
-      await tg.sendMessage(env, chatId, "رسالة الترحيب اتحدثت.", replyParams(message));
+      await tg.sendMessage(env, chatId, "Welcome message updated.", replyParams(message));
       return;
     }
     case "antilink": {
-      const enabled = args.toLowerCase() !== "off" && args !== "ايقاف" && args !== "إيقاف";
+      const enabled = args.toLowerCase() !== "off";
       await saveSettings(env, chatId, { antilink: { enabled } });
-      await tg.sendMessage(env, chatId, enabled ? "منع اللينكات اتفتح." : "منع اللينكات اتقفل.", replyParams(message));
+      await tg.sendMessage(env, chatId, enabled ? "Anti-link enabled." : "Anti-link disabled.", replyParams(message));
       return;
     }
     case "allow": {
       if (!args) {
         const list = settings.antilink.allowDomains;
-        await tg.sendMessage(env, chatId, list.length ? `المسموح: ${list.join(", ")}` : "مفيش دومينات مسموحة.", replyParams(message));
+        await tg.sendMessage(env, chatId, list.length ? `Allowed: ${list.join(", ")}` : "No allowed domains.", replyParams(message));
         return;
       }
       const domains = [...new Set([...settings.antilink.allowDomains, args.split(/\s+/)[0].toLowerCase()])];
       await saveSettings(env, chatId, { antilink: { allowDomains: domains } });
-      await tg.sendMessage(env, chatId, `تم استثناء: ${domains.join(", ")}`, replyParams(message));
+      await tg.sendMessage(env, chatId, `Allowed: ${domains.join(", ")}`, replyParams(message));
       return;
     }
     case "unallow": {
       const domains = settings.antilink.allowDomains.filter((d) => d !== args.toLowerCase());
       await saveSettings(env, chatId, { antilink: { allowDomains: domains } });
-      await tg.sendMessage(env, chatId, domains.length ? `المسموح: ${domains.join(", ")}` : "مفيش دومينات مسموحة.", replyParams(message));
+      await tg.sendMessage(env, chatId, domains.length ? `Allowed: ${domains.join(", ")}` : "No allowed domains.", replyParams(message));
       return;
     }
     case "antispam": {
-      const enabled = args.toLowerCase() !== "off" && args !== "ايقاف" && args !== "إيقاف";
+      const enabled = args.toLowerCase() !== "off";
       await saveSettings(env, chatId, { antispam: { enabled } });
-      await tg.sendMessage(env, chatId, enabled ? "منع السبام اتفتح." : "منع السبام اتقفل.", replyParams(message));
+      await tg.sendMessage(env, chatId, enabled ? "Anti-spam enabled." : "Anti-spam disabled.", replyParams(message));
       return;
     }
     case "setflood": {
       const [count, seconds] = args.split(/\s+/).map((n) => Number(n));
       if (!count || !seconds) {
-        await tg.sendMessage(env, chatId, "الشكل: /setflood 6 10 (عدد الرسايل وعدد الثواني)", replyParams(message));
+        await tg.sendMessage(env, chatId, "Usage: /setflood 6 10 (messages and seconds)", replyParams(message));
         return;
       }
       await saveSettings(env, chatId, { antispam: { floodMessages: count, floodSeconds: seconds } });
-      await tg.sendMessage(env, chatId, `تم: ${count} رسالة في ${seconds} ثانية.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `Set: ${count} messages in ${seconds}s.`, replyParams(message));
       return;
     }
     case "addword": {
       if (!args) {
-        await tg.sendMessage(env, chatId, "اكتب الكلمة بعد الأمر.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Type the word after the command.", replyParams(message));
         return;
       }
       const words = [...new Set([...settings.antispam.bannedWords, args.toLowerCase()])];
       await saveSettings(env, chatId, { antispam: { bannedWords: words } });
-      await tg.sendMessage(env, chatId, `اتضافت: ${args}.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `Added: ${args}.`, replyParams(message));
       return;
     }
     case "delword": {
       const words = settings.antispam.bannedWords.filter((w) => w !== args.toLowerCase());
       await saveSettings(env, chatId, { antispam: { bannedWords: words } });
-      await tg.sendMessage(env, chatId, `اتشالت: ${args}.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `Removed: ${args}.`, replyParams(message));
       return;
     }
     case "words": {
       const words = settings.antispam.bannedWords;
-      await tg.sendMessage(env, chatId, words.length ? words.join(", ") : "مفيش كلمات ممنوعة.", replyParams(message));
+      await tg.sendMessage(env, chatId, words.length ? words.join(", ") : "No banned words.", replyParams(message));
       return;
     }
     case "setlimits": {
@@ -601,7 +704,7 @@ async function onCommand(message, env, text) {
         await tg.sendMessage(
           env,
           chatId,
-          `الحالي: كتم بعد ${settings.escalation.muteAfter}، حظر بعد ${settings.escalation.banAfter}، مدة الكتم ${settings.escalation.muteMinutes} دقيقة.\nالشكل: /setlimits mute=3 ban=5 minutes=60`,
+          `Current: mute after ${settings.escalation.muteAfter}, ban after ${settings.escalation.banAfter}, mute length ${settings.escalation.muteMinutes} minutes.\nUsage: /setlimits mute=3 ban=5 minutes=60`,
           replyParams(message)
         );
         return;
@@ -610,15 +713,15 @@ async function onCommand(message, env, text) {
       await tg.sendMessage(
         env,
         chatId,
-        `تم: كتم بعد ${next.escalation.muteAfter}، حظر بعد ${next.escalation.banAfter}، مدة الكتم ${next.escalation.muteMinutes} دقيقة.`,
+        `Set: mute after ${next.escalation.muteAfter}, ban after ${next.escalation.banAfter}, mute length ${next.escalation.muteMinutes} minutes.`,
         replyParams(message)
       );
       return;
     }
     case "ai": {
-      const enabled = args.toLowerCase() !== "off" && args !== "ايقاف" && args !== "إيقاف";
+      const enabled = args.toLowerCase() !== "off";
       await saveSettings(env, chatId, { ai: { enabled } });
-      await tg.sendMessage(env, chatId, enabled ? "الذكاء الاصطناعي اتفتح." : "الذكاء الاصطناعي اتقفل.", replyParams(message));
+      await tg.sendMessage(env, chatId, enabled ? "AI enabled." : "AI disabled.", replyParams(message));
       return;
     }
     case "model": {
@@ -627,59 +730,59 @@ async function onCommand(message, env, text) {
         await tg.sendMessage(
           env,
           chatId,
-          `الموديل الحالي: ${settings.ai.provider || "auto"}\nاختار: /model auto أو /model groq أو /model gemini`,
+          `Current model: ${settings.ai.provider || "auto"}\nChoose: /model auto, /model groq or /model gemini`,
           replyParams(message)
         );
         return;
       }
       await saveSettings(env, chatId, { ai: { provider: choice === "auto" ? null : choice } });
-      await tg.sendMessage(env, chatId, `تم: ${choice}.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `Set: ${choice}.`, replyParams(message));
       return;
     }
     case "warn": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على رسالة العضو أو اكتب /warn ثم رقمه.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member's message or type /warn followed by their id.", replyParams(message));
         return;
       }
       const strikes = await addStrike(env, chatId, user.id);
       const decision = escalationFor(strikes, settings.escalation);
       await tg
-        .sendMessage(env, chatId, `${mention(user)} تحذير ${strikes}. ${decision.text}`, { parse_mode: "HTML" })
+        .sendMessage(env, chatId, `${mention(user)} warning ${strikes}. ${decision.text}`, { parse_mode: "HTML" })
         .catch(() => {});
       return;
     }
     case "warns": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على رسالة العضو.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member's message.", replyParams(message));
         return;
       }
       const strikes = await getStrikes(env, chatId, user.id);
-      await tg.sendMessage(env, chatId, `${displayName(user)}: ${strikes} مخالفة.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `${displayName(user)}: ${strikes} strikes.`, replyParams(message));
       return;
     }
     case "resetwarns": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على رسالة العضو.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member's message.", replyParams(message));
         return;
       }
       await clearStrikes(env, chatId, user.id);
-      await tg.sendMessage(env, chatId, `اتصفرت مخالفات ${displayName(user)}.`, replyParams(message));
+      await tg.sendMessage(env, chatId, `Strikes cleared for ${displayName(user)}.`, replyParams(message));
       return;
     }
     case "mute": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على رسالة العضو أو اكتب رقمه بعد الأمر.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member's message or type their id after the command.", replyParams(message));
         return;
       }
       const minutes = Number(args.split(/\s+/).find((a) => /^\d+$/.test(a))) || Number(settings.escalation.muteMinutes) || 60;
       const until = Math.floor(Date.now() / 1000) + minutes * 60;
       try {
         await tg.restrictChatMember(env, chatId, user.id, null, until);
-        await tg.sendMessage(env, chatId, `اتكتم ${displayName(user)} لمدة ${minutes} دقيقة.`, replyParams(message));
+        await tg.sendMessage(env, chatId, `${displayName(user)} muted for ${minutes} minutes.`, replyParams(message));
       } catch {
         await warnRights(env, chatId);
       }
@@ -688,12 +791,12 @@ async function onCommand(message, env, text) {
     case "unmute": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على رسالة العضو.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member's message.", replyParams(message));
         return;
       }
       try {
         await tg.unrestrictChatMember(env, chatId, user.id);
-        await tg.sendMessage(env, chatId, `اتفك الكتم عن ${displayName(user)}.`, replyParams(message));
+        await tg.sendMessage(env, chatId, `${displayName(user)} unmuted.`, replyParams(message));
       } catch {
         await warnRights(env, chatId);
       }
@@ -702,13 +805,13 @@ async function onCommand(message, env, text) {
     case "ban": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على رسالة العضو أو اكتب رقمه بعد الأمر.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member's message or type their id after the command.", replyParams(message));
         return;
       }
       try {
         await tg.banChatMember(env, chatId, user.id);
         if (message.reply_to_message) await tg.deleteMessage(env, chatId, message.reply_to_message.message_id).catch(() => {});
-        await tg.sendMessage(env, chatId, `اتحظر ${displayName(user)}.`, replyParams(message));
+        await tg.sendMessage(env, chatId, `${displayName(user)} banned.`, replyParams(message));
       } catch {
         await warnRights(env, chatId);
       }
@@ -717,12 +820,12 @@ async function onCommand(message, env, text) {
     case "unban": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اكتب رقم العضو بعد الأمر.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Type the member's id after the command.", replyParams(message));
         return;
       }
       try {
         await tg.unbanChatMember(env, chatId, user.id);
-        await tg.sendMessage(env, chatId, `اتفك الحظر عن ${displayName(user)}.`, replyParams(message));
+        await tg.sendMessage(env, chatId, `${displayName(user)} unbanned.`, replyParams(message));
       } catch {
         await warnRights(env, chatId);
       }
@@ -731,13 +834,13 @@ async function onCommand(message, env, text) {
     case "kick": {
       const user = targetUser(message);
       if (!user) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على رسالة العضو أو اكتب رقمه بعد الأمر.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member's message or type their id after the command.", replyParams(message));
         return;
       }
       try {
         await tg.banChatMember(env, chatId, user.id);
         await tg.unbanChatMember(env, chatId, user.id);
-        await tg.sendMessage(env, chatId, `اتشال ${displayName(user)} من الجروب.`, replyParams(message));
+        await tg.sendMessage(env, chatId, `${displayName(user)} removed from the group.`, replyParams(message));
       } catch {
         await warnRights(env, chatId);
       }
@@ -746,12 +849,12 @@ async function onCommand(message, env, text) {
     case "pin": {
       const target = message.reply_to_message;
       if (!target) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على الرسالة اللي عايز تثبتها.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the message you want to pin.", replyParams(message));
         return;
       }
       try {
         await tg.pinChatMessage(env, chatId, target.message_id, true);
-        await tg.sendMessage(env, chatId, "اتثبتت.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Pinned.", replyParams(message));
       } catch {
         await warnRights(env, chatId);
       }
@@ -760,7 +863,7 @@ async function onCommand(message, env, text) {
     case "del": {
       const target = message.reply_to_message;
       if (!target) {
-        await tg.sendMessage(env, chatId, "اعمل ريبلاي على الرسالة اللي عايز تمسحها.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the message you want to delete.", replyParams(message));
         return;
       }
       try {
@@ -778,13 +881,13 @@ async function onCommand(message, env, text) {
 
 function settingsText(settings) {
   return [
-    "<b>إعدادات الجروب</b>",
-    `ترحيب: ${settings.welcome.enabled ? "مفتوح" : "مقفول"}`,
-    `منع لينكات: ${settings.antilink.enabled ? "مفتوح" : "مقفول"}${settings.antilink.allowDomains.length ? ` (مسموح: ${settings.antilink.allowDomains.join(", ")})` : ""}`,
-    `منع سبام: ${settings.antispam.enabled ? "مفتوح" : "مقفول"} (${settings.antispam.floodMessages} رسالة / ${settings.antispam.floodSeconds} ثانية)`,
-    `كلمات ممنوعة: ${settings.antispam.bannedWords.length}`,
-    `التصعيد: تحذير ← كتم بعد ${settings.escalation.muteAfter} ← حظر بعد ${settings.escalation.banAfter} (كتم ${settings.escalation.muteMinutes} دقيقة)`,
-    `الذكاء الاصطناعي: ${settings.ai.enabled ? "مفتوح" : "مقفول"} (${settings.ai.provider || "auto"})`,
+    "<b>Group settings</b>",
+    `Welcome message: ${settings.welcome.enabled ? "on" : "off"}`,
+    `Anti-link: ${settings.antilink.enabled ? "on" : "off"}${settings.antilink.allowDomains.length ? ` (allowed: ${settings.antilink.allowDomains.join(", ")})` : ""}`,
+    `Anti-spam: ${settings.antispam.enabled ? "on" : "off"} (${settings.antispam.floodMessages} messages / ${settings.antispam.floodSeconds}s)`,
+    `Banned words: ${settings.antispam.bannedWords.length}`,
+    `Ladder: warn -> mute after ${settings.escalation.muteAfter} -> ban after ${settings.escalation.banAfter} (mute ${settings.escalation.muteMinutes} minutes)`,
+    `AI: ${settings.ai.enabled ? "on" : "off"} (${settings.ai.provider || "auto"})`,
   ].join("\n");
 }
 
@@ -794,14 +897,49 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  if (!data.startsWith("set:") || !chatId) {
+  if (!chatId || !(data.startsWith("set:") || data.startsWith("menu:"))) {
     await tg.answerCallbackQuery(env, query.id);
     return;
   }
 
+  if (data === "menu:close") {
+    await tg.answerCallbackQuery(env, query.id);
+    if (messageId) await tg.deleteMessage(env, chatId, messageId).catch(() => {});
+    return;
+  }
+
   const member = await getMember(env, chatId, userId, tg.getChatMember);
-  if (!isAdminMember(member)) {
-    await tg.answerCallbackQuery(env, query.id, "الأزرار دي للأدمن بس.");
+  const admin = isAdminMember(member);
+
+  if (data === "menu:help") {
+    await tg.answerCallbackQuery(env, query.id);
+    if (messageId) {
+      await tg.editMessageText(env, chatId, messageId, HELP_TEXT, {
+        reply_markup: { inline_keyboard: [[{ text: "Back", callback_data: "menu:home" }]] },
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (data.startsWith("menu:")) {
+    const view = data.slice(5);
+    if (!admin) {
+      await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
+      return;
+    }
+    const settings = await getSettings(env, chatId);
+    await tg.answerCallbackQuery(env, query.id);
+    if (messageId) {
+      await tg.editMessageText(env, chatId, messageId, menuText(view, settings), {
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: menuKeyboard(view, settings) },
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (!admin) {
+    await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
     return;
   }
 
@@ -811,24 +949,13 @@ async function handleCallback(query, env) {
   await saveSettings(env, chatId, { [section]: { enabled: !current } });
   const next = await getSettings(env, chatId);
 
-  await tg.answerCallbackQuery(env, query.id, next[section].enabled ? "اتفتح" : "اتقفل");
+  await tg.answerCallbackQuery(env, query.id, next[section].enabled ? "On" : "Off");
   if (messageId) {
     await tg
-      .editMessageText(env, chatId, messageId, settingsText(next), {
+      .editMessageText(env, chatId, messageId, menuText("settings", next), {
         parse_mode: "HTML",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: `${next.welcome.enabled ? "✅" : "❌"} ترحيب`, callback_data: "set:welcome" },
-              { text: `${next.antilink.enabled ? "✅" : "❌"} لينكات`, callback_data: "set:antilink" },
-            ],
-            [
-              { text: `${next.antispam.enabled ? "✅" : "❌"} سبام`, callback_data: "set:antispam" },
-              { text: `${next.ai.enabled ? "✅" : "❌"} ذكاء اصطناعي`, callback_data: "set:ai" },
-            ],
-          ],
-        },
+        reply_markup: { inline_keyboard: menuKeyboard("settings", next) },
       })
       .catch(() => {});
   }
-                             }
+}
