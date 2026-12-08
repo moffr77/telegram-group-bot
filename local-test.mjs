@@ -373,6 +373,30 @@ if (!OFFLINE) {
   }
 }
 
+// 17. quiz bank, quiz post, leaderboard, bare commands
+{
+  calls.length = 0;
+  await send(baseEnv, message("quiz add Capital of France? | Paris | Rome | Cairo", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("quiz add stores a question", lastText().includes("Added"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("quiz", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const q = callsOf("sendMessage").pop();
+  check("quiz posts a question with buttons", Boolean(q && q.payload.reply_markup && q.payload.reply_markup.inline_keyboard), (q && q.payload.text || "").slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("leaderboard", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("leaderboard answers members", lastText().includes("Leaderboard"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("rules", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("bare rules works without slash", lastText().includes("No rules set yet"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("ban this guy please", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("plain sentence is not a command", callsOf("banChatMember").length === 0 && callsOf("restrictChatMember").length === 0, "no moderation call");
+}
+
 server.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
