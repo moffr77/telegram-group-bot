@@ -688,6 +688,16 @@ if (!OFFLINE) {
   const poll = callsOf("sendPoll").pop();
   check("poll posts a native poll", Boolean(poll) && poll.payload.options.length === 2, poll ? JSON.stringify(poll.payload.options) : "none");
 
+  calls.length = 0;
+  await send(baseEnv, message("/logs", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("logs with no argument shows the state and keeps it", lastText().includes("Logs are off") || lastText().includes("Logs go to"), JSON.stringify(lastText()).slice(0, 120));
+  calls.length = 0;
+  await send(baseEnv, message("balance", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("balance shows coins and the daily state", /coins/.test(lastText()) && /daily/i.test(lastText()), lastText().slice(0, 80));
+  calls.length = 0;
+  await send(baseEnv, message("rank", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("rank shows XP to go and coins", lastText().includes("XP to go") && lastText().includes("Coins:"), lastText().slice(0, 90));
+
   // fsub: members outside the required channel are deleted and asked to join
   calls.length = 0;
   await send(baseEnv, message("fsub @nope", { from: { id: ADMIN_ID, first_name: "Admin" } }));
@@ -913,7 +923,7 @@ if (!OFFLINE) {
 
   calls.length = 0;
   await send(baseEnv, message("work", { from: { id: MEMBER_ID, first_name: "Member" } }));
-  check("work pays coins", lastText().includes("coins for the shift"), lastText().slice(0, 60));
+  check("work pays coins", /\+\d+ coins\. Balance/.test(lastText()), lastText().slice(0, 60));
 
   calls.length = 0;
   await send(baseEnv, message("work", { from: { id: MEMBER_ID, first_name: "Member" } }));

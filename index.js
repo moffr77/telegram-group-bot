@@ -1218,18 +1218,37 @@ async function dailyCommand(message, env, chatId) {
     await tg.sendMessage(env, chatId, `You already claimed today. Come back in about ${hours}h.`, replyParams(message));
     return;
   }
+  // A claim within 48 hours of the last one keeps the streak going; each day of
+  // streak adds 10 coins, up to +50.
+  const kept = Number(rec.lastDaily || 0) > 0 && Date.now() - Number(rec.lastDaily) < 2 * DAILY_MS;
+  rec.streak = kept ? Number(rec.streak || 0) + 1 : 1;
+  const bonus = Math.min(50, (rec.streak - 1) * 10);
   rec.lastDaily = Date.now();
   rec.name = displayName(message.from);
-  rec.coins = Number(rec.coins || 0) + DAILY_COINS;
+  rec.coins = Number(rec.coins || 0) + DAILY_COINS + bonus;
   eco.users[id] = rec;
   await storePut(env, `eco:${chatId}`, eco);
-  await tg.sendMessage(env, chatId, `+${DAILY_COINS} coins. Balance: ${rec.coins}.`, replyParams(message));
+  await tg.sendMessage(
+    env,
+    chatId,
+    bonus
+      ? `+${DAILY_COINS + bonus} coins (${DAILY_COINS} plus ${bonus} for a ${rec.streak}-day streak). Balance: ${rec.coins}.`
+      : `+${DAILY_COINS} coins. Balance: ${rec.coins}.`,
+    replyParams(message),
+  );
 }
 
 async function balanceCommand(message, env, chatId) {
   const eco = await ecoGet(env, chatId);
   const rec = eco.users[String(message.from.id)] || { coins: 0 };
-  await tg.sendMessage(env, chatId, `You have ${Number(rec.coins || 0)} coins.`, replyParams(message));
+  const coins = Number(rec.coins || 0);
+  const all = Object.values(eco.users);
+  const place = all.filter((u) => Number(u.coins || 0) > coins).length + 1;
+  const wait = DAILY_MS - (Date.now() - Number(rec.lastDaily || 0));
+  const lines = [`You have ${coins} coins.`];
+  if (all.length > 1 && coins > 0) lines.push(`Place ${place} of ${all.length} in this group.`);
+  lines.push(wait > 0 ? `Daily bonus again in about ${Math.max(1, Math.ceil(wait / 3600000))}h.` : "Your daily bonus is ready: daily");
+  await tg.sendMessage(env, chatId, lines.join("\n"), replyParams(message));
 }
 
 async function payCommand(message, env, chatId, args) {
@@ -1744,12 +1763,23 @@ async function workCommand(message, env, chatId) {
     return;
   }
   const pay = 10 + Math.floor(Math.random() * 21);
+  const jobs = [
+    "You delivered pizza on a scooter.",
+    "You fixed the group's Wi-Fi.",
+    "You walked three dogs without losing one.",
+    "You wrote a very confident bug report.",
+    "You sold lemonade at the bus stop.",
+    "You moderated a debate about pineapple pizza.",
+    "You washed the admin's car.",
+    "You translated a menu with great courage.",
+  ];
+  const job = jobs[Math.floor(Math.random() * jobs.length)];
   rec.lastWork = Date.now();
   rec.name = displayName(message.from);
   rec.coins = Number(rec.coins || 0) + pay;
   eco.users[id] = rec;
   await storePut(env, `eco:${chatId}`, eco);
-  await tg.sendMessage(env, chatId, `+${pay} coins for the shift. Balance: ${rec.coins}.`, replyParams(message));
+  await tg.sendMessage(env, chatId, `${job} +${pay} coins. Balance: ${rec.coins}.`, replyParams(message));
 }
 
 async function shopGet(env, chatId) {
@@ -3889,7 +3919,8 @@ async function onCommand(message, env, text) {
   }
 
   if (name === "rank") {
-    await tg.sendMessage(env, chatId, await rankText(env, chatId, message.from || {}), { parse_mode: "HTML", ...replyParams(message) });
+    const who = (message.reply_to_message && message.reply_to_message.from && !message.reply_to_message.from.is_bot ? message.reply_to_message.from : null) || message.from || {};
+    await tg.sendMessage(env, chatId, await rankText(env, chatId, who), { parse_mode: "HTML", ...replyParams(message) });
     return;
   }
 
@@ -4439,12 +4470,31 @@ async function onCommand(message, env, text) {
       return;
     }
     case "logs": {
-      if (!args || /^off$/i.test(args)) {
+      const current = (settings.logs && settings.logs.channelId) || "";
+      if (!args) {
+        await tg.sendMessage(env, chatId, current ? `Logs go to ${escapeHtml(current)}.\nTry it with logs test, switch off with logs off.` : "Logs are off.\nSet a channel with logs @channel or a chat id, and the bot must be an admin there.", replyParams(message));
+        return;
+      }
+      if (/^off$/i.test(args)) {
         await saveSettings(env, chatId, { logs: { channelId: "" } });
         await tg.sendMessage(env, chatId, "Logs off.", replyParams(message));
         return;
       }
+      if (/^test$/i.test(args)) {
+        if (!current) {
+          await tg.sendMessage(env, chatId, "Logs are off. Set a channel first.", replyParams(message));
+          return;
+        }
+        const ok = await tg.sendMessage(env, current, "Log test: this channel receives the group's logs.").then(() => true, () => false);
+        await tg.sendMessage(env, chatId, ok ? "Test line sent." : "I could not post there. Check the channel and that I am an admin.", replyParams(message));
+        return;
+      }
       const target = args.replace(/^set\s+/i, "").trim();
+      const reachable = await tg.sendMessage(env, target, "Logs for this group will appear here.").then(() => true, () => false);
+      if (!reachable) {
+        await tg.sendMessage(env, chatId, "I cannot post there, so nothing was saved. Add me as an admin of that channel first.", replyParams(message));
+        return;
+      }
       await saveSettings(env, chatId, { logs: { channelId: target } });
       await tg.sendMessage(env, chatId, `Logs will go to ${escapeHtml(target)}.`, replyParams(message));
       return;
@@ -6042,7 +6092,9 @@ async function rankText(env, chatId, user) {
     `<b>${escapeHtml(displayName(user))}</b>`,
     `Level ${level} - ${xp} XP`,
     `[${"=".repeat(filled)}${"-".repeat(10 - filled)}] ${pct}% to level ${level + 1}`,
+    `${Math.max(0, next - xp)} XP to go.`,
     `Rep: ${rep}`,
+    `Coins: ${Number(((await ecoGet(env, chatId)).users[String(user.id)] || {}).coins || 0)}`,
     ...(role ? [`Role: ${escapeHtml(role)}`] : []),
   ].join("\n");
 }
