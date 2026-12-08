@@ -161,9 +161,11 @@ export async function runWatchdog({ cfg, telegram, store, localState, log = () =
   const report = { at: new Date(now()).toISOString(), primary: null, fallback: null, action: "none", reason: "", webhook: null, ok: true };
 
   let state = localState || initialState();
+  let storedRaw = null;
   if (!localState && store) {
     try {
       const stored = await store.get("wd:state");
+      storedRaw = stored || null;
       if (stored) state = { ...state, ...JSON.parse(stored) };
     } catch {
       /* run with the last known state */
@@ -185,11 +187,28 @@ export async function runWatchdog({ cfg, telegram, store, localState, log = () =
   const targetBase = state.active === "fallback" ? config.fallbackBase : config.primaryBase;
   const targetUrl = targetBase ? `${targetBase.replace(/\/$/, "")}${config.webhookPath}` : "";
 
+  // Writes are rationed. The free KV plan allows 1,000 writes a day and a tick
+  // a minute would spend 2,880 on its own, so the state key is written only
+  // when the state actually changed and the active-host key only when the host
+  // changed or its day-long TTL needs refreshing (once every 12 hours).
   const persist = async () => {
     if (!store) return;
+    const t = now();
+    const activeStale =
+      state.activeWritten !== state.active ||
+      !state.activeWrittenAt ||
+      t - state.activeWrittenAt > 12 * 3600 * 1000;
+    if (activeStale) {
+      state.activeWritten = state.active;
+      state.activeWrittenAt = t;
+    }
+    const raw = JSON.stringify(state);
     try {
-      await store.put("wd:state", JSON.stringify(state));
-      await store.put("wd:active", state.active, { expirationTtl: 86400 });
+      if (activeStale) await store.put("wd:active", state.active, { expirationTtl: 86400 });
+      if (raw !== storedRaw) {
+        await store.put("wd:state", raw);
+        storedRaw = raw;
+      }
     } catch {
       /* the flip matters more than the bookkeeping */
     }
