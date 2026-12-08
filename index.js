@@ -779,6 +779,7 @@ async function onJoin(message, env) {
       const timeout = Number(settings.captcha.timeoutSeconds || 120);
       try {
         await tg.restrictChatMember(env, chat.id, member.id, undefined);
+        forgetList("cap:");
         await env.STATE.put(
           `cap:${chat.id}:${member.id}`,
           JSON.stringify({ chatId: chat.id, userId: member.id, deadline: Date.now() + timeout * 1000 }),
@@ -1150,6 +1151,7 @@ async function storeGet(env, key) {
 async function storePut(env, key, value, ttl) {
   if (env && env.STATE && typeof env.STATE.put === "function") {
     await env.STATE.put(key, JSON.stringify(value), ttl ? { expirationTtl: ttl } : {});
+    forgetList(key);
     return;
   }
   memKv.set(key, value);
@@ -4753,15 +4755,65 @@ async function statsText(env, chatId) {
   ].join("\n");
 }
 
+// --- listing keys without burning the free tier -------------------------------
+//
+// The Workers Free plan allows 1,000 KV list requests a day, and the cron runs
+// eleven sweeps every minute, each of which lists a prefix. That is thousands of
+// lists by breakfast, and once the day's allowance is gone every list throws, so
+// reminders, schedules, feeds and the mute sweep all go quiet until midnight UTC.
+// Reads are the roomy quota (100,000 a day), so a listed prefix is kept in the
+// isolate for a while and re-listed early only when something a sweep needs to
+// see has just been written.
+const LIST_TTL_MS = 20 * 60 * 1000; // a stale key list costs minutes of delay, not correctness
+const LIST_BACKOFF_MS = 10 * 60 * 1000; // after a failed list, stop asking for a while
+
+// Prefixes where a sweep has to see a brand new key straight away: a reminder
+// that fires, a mute that starts, a captcha that is waiting, a member who asked
+// to be notified. Everything else (a new chat, a message counter) can wait for
+// the TTL; those keys change with ordinary traffic and re-listing them is what
+// spends the day's allowance.
+const LIST_FRESH_PREFIXES = new Set(["mute:", "ban:", "rem:", "cap:", "notify:", "afk:"]);
+
+const listCache = new Map(); // prefix -> { at, keys, failUntil }
+
+function listPrefix(key) {
+  const text = String(key);
+  const cut = text.indexOf(":");
+  return cut === -1 ? text : text.slice(0, cut + 1);
+}
+
+// Drop the cached key list for a prefix a sweep must see now. Called when such a
+// key is created, never when one is deleted: a sweep deleting an expired key
+// would otherwise keep its own cache cold and list every minute.
+function forgetList(key) {
+  const prefix = listPrefix(key);
+  if (LIST_FRESH_PREFIXES.has(prefix)) listCache.delete(prefix);
+}
+
 async function kvList(env, prefix) {
   if (!env.STATE || typeof env.STATE.list !== "function") return [];
+  const now = Date.now();
+  const entry = listCache.get(prefix);
+  if (entry) {
+    if (entry.failUntil && now < entry.failUntil) return entry.keys;
+    if (now - entry.at < LIST_TTL_MS) return entry.keys;
+  }
   const out = [];
   let cursor;
-  do {
-    const page = await env.STATE.list({ prefix, cursor });
-    for (const key of page.keys || []) out.push(key.name);
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
+  try {
+    do {
+      const page = await env.STATE.list({ prefix, cursor });
+      for (const key of page.keys || []) out.push(key.name);
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+  } catch {
+    // The day's list allowance is spent, or KV is unhappy. Keep serving the last
+    // known keys so the sweeps keep working, and stop asking for a while.
+    const keys = entry ? entry.keys : [];
+    listCache.set(prefix, { at: entry ? entry.at : now, keys, failUntil: now + LIST_BACKOFF_MS });
+    return keys;
+  }
+  listCache.set(prefix, { at: now, keys: out, failUntil: 0 });
   return out;
 }
 
@@ -5904,6 +5956,7 @@ async function addReminder(message, env, args) {
   }
   const due = Date.now() + ms;
   const key = `rem:${chatId}:${due}:${message.message_id}`;
+  forgetList(key);
   await env.STATE.put(key, JSON.stringify({ chatId, due, text: match[3].slice(0, 400), by: displayName(message.from || {}) }), { expirationTtl: Math.ceil(ms / 1000) + 3600 });
   await tg.sendMessage(env, chatId, `Reminder set for ${match[1]}${unit}.`, replyParams(message));
 }

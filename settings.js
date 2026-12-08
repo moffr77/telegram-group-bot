@@ -97,8 +97,26 @@ function mergeSection(base, patch) {
   return out;
 }
 
+// The cron runs eleven sweeps a minute and eight of them read the settings of
+// every known chat, which is most of the Worker's KV reads in a quiet hour. The
+// free plan allows 100,000 reads a day, so the stored record is kept for a
+// minute: a setting an admin changes still lands at once, because saveSettings
+// drops the copy it just wrote.
+const storedMemo = new Map(); // chatId -> { at, raw }
+const STORED_MEMO_MS = 60 * 1000;
+
+async function storedSettings(env, chatId) {
+  const key = String(chatId);
+  const hit = storedMemo.get(key);
+  const now = Date.now();
+  if (hit && now - hit.at < STORED_MEMO_MS) return hit.raw;
+  const raw = (await kvGet(env, `g:${key}`)) || {};
+  storedMemo.set(key, { at: now, raw });
+  return raw;
+}
+
 export async function getSettings(env, chatId) {
-  const stored = (await kvGet(env, `g:${chatId}`)) || {};
+  const stored = await storedSettings(env, chatId);
   const merged = {};
   for (const [section, defaults] of Object.entries(DEFAULT_SETTINGS)) {
     merged[section] = mergeSection(defaults, stored[section]);
@@ -109,6 +127,7 @@ export async function getSettings(env, chatId) {
     merged.captcha.enabled = false;
     merged.captcha.offByDefault = true;
     await kvPut(env, `g:${chatId}`, { ...stored, captcha: merged.captcha }, SETTINGS_TTL);
+    storedMemo.set(String(chatId), { at: Date.now(), raw: { ...stored, captcha: merged.captcha } });
   }
   return merged;
 }
@@ -124,6 +143,7 @@ export async function saveSettings(env, chatId, patch) {
     }
   }
   await kvPut(env, `g:${chatId}`, next, SETTINGS_TTL);
+  storedMemo.delete(String(chatId));
   return next;
 }
 
