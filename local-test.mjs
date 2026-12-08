@@ -421,6 +421,46 @@ if (!OFFLINE) {
   check("game stop replies", lastText().includes("Round stopped"), lastText().slice(0, 60));
 }
 
+// 19. every inline button family reaches its handler and answers the callback
+{
+  const cb = (data, chat, fromId = ADMIN_ID) => ({
+    update_id: (updateId += 1),
+    callback_query: {
+      id: `cb-${data}-${updateId}`,
+      from: { id: fromId, first_name: "User" },
+      data,
+      message: { message_id: 88, chat },
+    },
+  });
+  const DM = { id: 5550001, type: "private" };
+
+  calls.length = 0;
+  await send(baseEnv, cb("menu:settings", DM));
+  check("DM menu button answers the callback", callsOf("answerCallbackQuery").length >= 1);
+  check("DM menu button edits the message", callsOf("editMessageText").length === 1);
+  check("DM menu is not blocked as non-admin", !callsOf("answerCallbackQuery").some((c) => String(c.payload.text || "").includes("admins only")), "allowed");
+
+  calls.length = 0;
+  await send(baseEnv, cb("menu:games", DM));
+  check("DM games menu answers and edits", callsOf("answerCallbackQuery").length >= 1 && callsOf("editMessageText").length === 1);
+
+  calls.length = 0;
+  await send(baseEnv, cb("cap:123", DM, 123));
+  check("captcha button reaches its handler", callsOf("restrictChatMember").length === 1, "unrestrict sent");
+
+  calls.length = 0;
+  await send(baseEnv, message("challenge set Ship it | 7", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  calls.length = 0;
+  await send(baseEnv, cb("ch:join", { id: GROUP_ID, type: "supergroup" }, MEMBER_ID));
+  const answered = callsOf("answerCallbackQuery").map((c) => String(c.payload.text || ""));
+  check("challenge Join button answers", answered.some((t) => t.includes("You are in")), answered.join(" | "));
+
+  calls.length = 0;
+  await send(baseEnv, cb("menu:settings", { id: GROUP_ID, type: "supergroup" }, MEMBER_ID));
+  const refused = callsOf("answerCallbackQuery").map((c) => String(c.payload.text || ""));
+  check("group menu still refuses non-admins", refused.some((t) => t.includes("admins only")), refused.join(" | "));
+}
+
 server.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
