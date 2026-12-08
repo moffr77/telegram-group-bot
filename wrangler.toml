@@ -31,3 +31,8 @@ SHOW_DIAGNOSTICS = "0"
 # Secrets are never written here. Set them with:
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN
 #   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+
+# Per-group settings and warning counters (created with wrangler kv namespace create STATE)
+[[kv_namespaces]]
+binding = "STATE"
+id = "61c6767af5ae48508594e86509bb86f8"
