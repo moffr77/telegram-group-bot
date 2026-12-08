@@ -265,7 +265,9 @@ export default {
         const results = [];
         for (const model of models) {
           try {
-            const answer = await env.AI.run(model, { prompt: text, text, lang: "en" });
+            // Image models take the prompt alone; the voice models take the rest.
+            const payload = /flux|stable-diffusion|sdxl/i.test(model) ? { prompt: text } : { prompt: text, text, lang: "en" };
+            const answer = await env.AI.run(model, payload);
             const audio = answer && (answer.audio || (answer.result && answer.result.audio));
             results.push({
               model,
