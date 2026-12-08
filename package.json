@@ -10,7 +10,8 @@
     "deploy": "wrangler deploy",
     "tail": "wrangler tail",
     "test": "node local-test.mjs && node i18n-lint.mjs && node i18n-audit.mjs && node i18n-games-check.mjs",
-    "test:offline": "node local-test.mjs --offline && node i18n-lint.mjs && node i18n-audit.mjs"
+    "test:offline": "node local-test.mjs --offline && node i18n-lint.mjs && node i18n-audit.mjs",
+    "test:failover": "node failover/test/sim.mjs"
   },
   "devDependencies": {
     "wrangler": "^4"
