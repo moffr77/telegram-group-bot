@@ -10,6 +10,7 @@
 import http from "node:http";
 import worker from "./index.js";
 import * as uno from "./uno.js";
+import * as mafia from "./mafia.js";
 import * as akinator from "./akinator.js";
 
 const OFFLINE = process.argv.includes("--offline");
@@ -2241,6 +2242,24 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
     calls.length = 0;
     await send(env, msgIn(MG, "mafia stop", { from: P[0] }));
     check("the host closes the mafia table", lastText().includes("Mafia closed") && !load(), lastText().slice(0, 30));
+  }
+
+  // mafia rules on their own: seven players, two mafia
+  {
+    const seven = mafia.createGame({ id: 1, name: "A" });
+    for (let i = 2; i <= 7; i += 1) mafia.join(seven, { id: i, name: `P${i}` });
+    mafia.start(seven);
+    const wolves = seven.players.filter((p) => p.role === "mafia");
+    check("seven players get two mafia, a doctor and a detective", wolves.length === 2 && seven.players.filter((p) => p.role === "doctor").length === 1 && seven.players.filter((p) => p.role === "detective").length === 1, wolves.length + " mafia");
+    const living = mafia.alive(seven).filter((p) => !wolves.some((w) => w.id === p.id));
+    const first = mafia.nightAct(seven, wolves[0].id, "k", living[0].id);
+    const second = mafia.nightAct(seven, wolves[1].id, "k", living[1].id);
+    check("the second mafia cannot pick a second victim", first.ok && second.err === "done", String(second.err));
+    const doc = seven.players.find((p) => p.role === "doctor");
+    const det = seven.players.find((p) => p.role === "detective");
+    mafia.nightAct(seven, doc.id, "d", living[1].id);
+    mafia.nightAct(seven, det.id, "x", wolves[0].id);
+    check("the night closes once every special role acted", mafia.nightReady(seven));
   }
 
   // the uno rules on their own, where the deck is set by hand
