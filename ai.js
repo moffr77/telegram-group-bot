@@ -72,6 +72,25 @@ export function translateMessages({ text, target }) {
   ];
 }
 
+export function quizMessages() {
+  return [
+    {
+      role: "system",
+      content: [
+        "You write one multiple-choice question for a group chat.",
+        "Allowed topics: general knowledge, science, geography, history of technology, English vocabulary.",
+        "Never write questions about religion, the Quran, hadith, fiqh, or any religious ruling.",
+        "Reply with JSON only: {\"q\":\"question\",\"correct\":\"right answer\",\"wrongs\":[\"a\",\"b\",\"c\"]}",
+      ].join(" "),
+    },
+    { role: "user", content: "Give me one question now." },
+  ];
+}
+
+export async function makeQuiz(env, { preferred, maxTokens = 300 } = {}) {
+  return runChat(env, { messages: quizMessages(), maxTokens, preferred });
+}
+
 export async function translate(env, { text, target, preferred, maxTokens = 900 }) {
   return runChat(env, { messages: translateMessages({ text, target }), maxTokens, preferred });
 }
