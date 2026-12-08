@@ -7,7 +7,10 @@
 
 import { tick } from "../../failover/netlify-lib.js";
 
-export const config = { schedule: "* * * * *" };
+// The schedule is OFF on purpose: the watchdog moves to a GitHub Actions
+// workflow, and until the fallback is proven to answer, nothing may move the
+// webhook. The function stays deployed but is never invoked on a timer.
+export const config = {};
 
 export default async () => {
   try {
