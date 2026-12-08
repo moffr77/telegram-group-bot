@@ -56,6 +56,7 @@ import { WRITE_TASKS } from "./writing.js";
 import { feedbackNote } from "./owner-note.js";
 import * as uno from "./uno.js";
 import * as mafia from "./mafia.js";
+import * as akinator from "./akinator.js";
 import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
 import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
 
@@ -94,7 +95,7 @@ const HELP_TEXT = [
   "Tell the admin: feedback <your message>",
   "Invites and admin: referral · fsub @channel · export_users",
   "Cards: uno (then Join, Start, My hand) · uno play 3 · uno play 3 red · uno draw · uno stop",
-  "Group games: mafia (then Join, Start, My role) · mafia stop",
+  "Group games: mafia (then Join, Start, My role) · mafia stop · akinator (then Yes, No, Maybe) · akinator stop",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
@@ -1039,7 +1040,7 @@ const OPTIONAL_WORDS = new Set([
   "news", "stock", "recipe", "lyrics", "podcast", "anime", "steam", "nasa", "quake",
   "holiday", "sun", "distance", "map", "arxiv", "periodic", "ebook", "github", "graph",
   "imagine", "vision", "ocr",
-  "broadcast", "maintenance", "fsub", "referral", "export_users", "uno", "mafia",
+  "broadcast", "maintenance", "fsub", "referral", "export_users", "uno", "mafia", "akinator",
   "flag", "logo", "mathduel", "hangman", "wordchain",
   "pdf_chat", "exif", "burn", "fake_id", "tempmail",
 ]);
@@ -3676,6 +3677,136 @@ async function inRequiredChannel(env, channel, userId) {
 }
 
 
+// --- Akinator -----------------------------------------------------------------
+// A local bank (akinator.js) and local questions: no AI, so the game works the
+// same when every free limit is spent. One KV key per chat, gone after half an
+// hour idle.
+
+const akiKey = (chatId) => `aki:${chatId}`;
+const akiMemo = new Map();
+
+const AKI_QUESTIONS = {
+  animal: "Is it a living animal?",
+  plant: "Is it a plant?",
+  food: "Can you eat it?",
+  drink: "Is it something you drink?",
+  electronic: "Does it use electricity?",
+  vehicle: "Is it used to travel from place to place?",
+  furniture: "Is it a piece of furniture?",
+  clothing: "Is it something you wear?",
+  tool: "Is it a tool?",
+  place: "Is it a building or a place?",
+  natural: "Does it exist in nature without people making it?",
+  flies: "Can it fly?",
+  wheels: "Does it have wheels?",
+  legs: "Does it have legs?",
+  water: "Is it found in water?",
+  kitchen: "Would you find it in a kitchen?",
+  pocket: "Can it fit in your pocket?",
+  daily: "Do most people use it every day?",
+  sound: "Does it make a sound?",
+  hot: "Is it usually hot?",
+};
+
+async function akinatorLoad(env, chatId) {
+  const game = (await storeGet(env, akiKey(chatId))) || akiMemo.get(String(chatId)) || null;
+  return game && !akinator.isStale(game) ? game : null;
+}
+
+async function akinatorSave(env, chatId, game) {
+  akiMemo.set(String(chatId), game);
+  await storePut(env, akiKey(chatId), game, 1800);
+}
+
+async function akinatorClear(env, chatId) {
+  akiMemo.delete(String(chatId));
+  // Delete the key: a stored null can still be read back as a live table.
+  await storeDel(env, akiKey(chatId)).catch(() => {});
+  await storePut(env, akiKey(chatId), null, 60).catch(() => {});
+}
+
+function akiKeyboard(guessing) {
+  const row = [{ text: "Yes", callback_data: "ak:y" }, { text: "No", callback_data: "ak:n" }];
+  if (!guessing) row.push({ text: "Maybe", callback_data: "ak:m" });
+  return [row, [{ text: "Stop", callback_data: "ak:stop" }]];
+}
+
+function akiQuestion(tag, game) {
+  return `<b>Akinator</b>\nQuestion ${game.asked.length + 1}\n${AKI_QUESTIONS[tag] || ""}`;
+}
+
+async function akiAfter(env, chatId, game, out, lang) {
+  if (out.done === "lost") {
+    await akinatorClear(env, chatId);
+    return { text: "I give up, you win. Start again with akinator." };
+  }
+  if (out.done === "guess") {
+    game.tag = null;
+    await akinatorSave(env, chatId, game);
+    return { text: `<b>Akinator</b>\nI think it is ${escapeHtml(akinator.nameFor(out.id, lang))}. Am I right?`, buttons: akiKeyboard(true) };
+  }
+  game.tag = out.tag;
+  await akinatorSave(env, chatId, game);
+  return { text: akiQuestion(out.tag, game), buttons: akiKeyboard(false) };
+}
+
+async function akinatorAct(env, chatId, lang, action) {
+  let game = await akinatorLoad(env, chatId);
+
+  if (action === "new") {
+    game = akinator.createGame();
+    const tag = akinator.nextQuestion(game);
+    game.tag = tag;
+    await akinatorSave(env, chatId, game);
+    return {
+      text: `Think of something: an animal, a thing, a place, food. I will ask yes or no questions.\n${akiQuestion(tag, game)}`,
+      buttons: akiKeyboard(false),
+    };
+  }
+  if (!game) return { alert: "No Akinator game here yet. Start one with akinator." };
+  if (action === "stop") {
+    await akinatorClear(env, chatId);
+    return { text: "Akinator closed." };
+  }
+  if (action === "yes" || action === "no" || action === "maybe") {
+    if (!game.tag) {
+      if (action === "yes") {
+        const id = game.guess;
+        await akinatorClear(env, chatId);
+        return { text: `I win. It was ${escapeHtml(akinator.nameFor(id, lang))}. Play again with akinator.` };
+      }
+      if (action === "maybe") return { alert: "It is yes or no at this point." };
+      return akiAfter(env, chatId, game, akinator.wrong(game), lang);
+    }
+    return akiAfter(env, chatId, game, akinator.answer(game, game.tag, action), lang);
+  }
+  return { alert: "Unknown Akinator move." };
+}
+
+async function akinatorCommand(message, env, args) {
+  const chatId = message.chat.id;
+  const lang = await chatLang(env, chatId);
+  const word = String(args || "").trim();
+  const first = word.split(/\s+/)[0].toLowerCase();
+  if (word && !/^(stop|status)$/.test(first)) return;
+  if (first === "status") {
+    const game = await akinatorLoad(env, chatId);
+    if (!game) {
+      await tg.sendMessage(env, chatId, "No Akinator game here yet. Start one with akinator.", replyParams(message));
+      return;
+    }
+    const text = game.tag ? akiQuestion(game.tag, game) : `<b>Akinator</b>\nI think it is ${escapeHtml(akinator.nameFor(game.guess, lang))}. Am I right?`;
+    await tg.sendMessage(env, chatId, text, { parse_mode: "HTML", reply_markup: { inline_keyboard: akiKeyboard(!game.tag) } });
+    return;
+  }
+  const out = await akinatorAct(env, chatId, lang, first === "stop" ? "stop" : "new");
+  if (out.text) {
+    await tg.sendMessage(env, chatId, out.text, { parse_mode: "HTML", reply_markup: out.buttons ? { inline_keyboard: out.buttons } : undefined });
+  } else if (out.alert) {
+    await tg.sendMessage(env, chatId, out.alert, replyParams(message));
+  }
+}
+
 // --- Mafia --------------------------------------------------------------------
 // Local rules (mafia.js). Every secret stays private: a role is chosen with a
 // button and answered with an alert only the presser sees, so the group never
@@ -3696,6 +3827,8 @@ async function mafiaSave(env, chatId, game) {
 
 async function mafiaClear(env, chatId) {
   mafiaMemo.delete(String(chatId));
+  // Delete the key: a stored null can still be read back as a live table.
+  await storeDel(env, mafiaKey(chatId)).catch(() => {});
   await storePut(env, mafiaKey(chatId), null, 60).catch(() => {});
 }
 
@@ -3928,6 +4061,8 @@ async function unoSave(env, chatId, game) {
 
 async function unoClear(env, chatId) {
   unoMemo.delete(String(chatId));
+  // Delete the key: a stored null can still be read back as a live table.
+  await storeDel(env, unoKey(chatId)).catch(() => {});
   await storePut(env, unoKey(chatId), null, 60).catch(() => {});
 }
 
@@ -4158,6 +4293,11 @@ async function extrasCommand(name, message, env, args) {
     return true;
   }
 
+  if (name === "akinator") {
+    await akinatorCommand(message, env, args);
+    return true;
+  }
+
   if (name === "export_users") {
     if (!isGroup) {
       await tg.sendMessage(env, chatId, "These commands only work inside groups.", replyParams(message));
@@ -4195,7 +4335,7 @@ async function onCommand(message, env, text) {
     return;
   }
 
-  if (["broadcast", "maintenance", "fsub", "referral", "export_users", "uno", "mafia"].includes(name)) {
+  if (["broadcast", "maintenance", "fsub", "referral", "export_users", "uno", "mafia", "akinator"].includes(name)) {
     if (await extrasCommand(name, message, env, args)) return;
   }
 
@@ -6628,7 +6768,7 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "uno:", "mf:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "uno:", "mf:", "ak:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -6728,6 +6868,18 @@ async function handleCallback(query, env) {
     await tg.answerCallbackQuery(env, query.id, "Balances reset.");
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, target === "all" ? "Coin balances reset for the whole group." : "Coin balance reset for that member.");
+    }
+    return;
+  }
+
+  if (data.startsWith("ak:")) {
+    const lang = await chatLang(env, chatId);
+    const key = data.slice(3);
+    const action = key === "y" ? "yes" : key === "n" ? "no" : key === "m" ? "maybe" : key;
+    const out = await akinatorAct(env, chatId, lang, action);
+    await tg.answerCallbackQuery(env, query.id, out.alert ? out.alert.slice(0, 190) : undefined, Boolean(out.alert));
+    if (out.text) {
+      await tg.sendMessage(env, chatId, out.text, { parse_mode: "HTML", reply_markup: out.buttons ? { inline_keyboard: out.buttons } : undefined }).catch(() => {});
     }
     return;
   }

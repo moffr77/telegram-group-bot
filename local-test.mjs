@@ -10,6 +10,7 @@
 import http from "node:http";
 import worker from "./index.js";
 import * as uno from "./uno.js";
+import * as akinator from "./akinator.js";
 
 const OFFLINE = process.argv.includes("--offline");
 const ADMIN_ID = 111;
@@ -2145,6 +2146,41 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
     console.log(`   KV per ${plain} plain messages: ${writes} writes, ${reads} reads, ${lists} lists`);
   }
 
+
+  // Akinator: a local bank, yes/no questions, a guess and a stop
+  {
+    const AG = { id: -1006060606060, type: "supergroup", title: "Aki Group" };
+    const U = { id: 771, first_name: "Ana" };
+    const press = (data) =>
+      send(env, { update_id: (updateId += 1), callback_query: { id: `cb-ak-${updateId}`, from: U, data, message: { message_id: 1, chat: AG } } });
+    const load = () => JSON.parse(kv._map.get(`aki:${AG.id}`) || "null");
+    const alerts = () => callsOf("answerCallbackQuery").map((c) => c.payload.text || "");
+    calls.length = 0;
+    await press("ak:y");
+    check("an answer with no game is refused", alerts().some((a) => a.includes("No Akinator game")), alerts().join("|"));
+    calls.length = 0;
+    await send(env, msgIn(AG, "akinator", { from: U }));
+    check("akinator opens with a question and buttons", lastText().includes("Question 1") && Boolean(callsOf("sendMessage").pop().payload.reply_markup), lastText().slice(0, 60));
+    const first = load();
+    check("the bank starts whole", first && first.candidates.length === akinator.BANK.length, String(first && first.candidates.length));
+    const target = "cat";
+    const tags = akinator.entity(target).tags;
+    let guard = 0;
+    while (guard++ < 25) {
+      const g = load();
+      if (!g || !g.tag) break;
+      await press(tags.includes(g.tag) ? "ak:y" : "ak:n");
+    }
+    const narrowed = load();
+    check("honest answers narrow the bank", narrowed && narrowed.candidates.length <= 3, narrowed && String(narrowed.candidates.length));
+    check("it ends on a guess", lastText().includes("Am I right?"), lastText().slice(0, 70));
+    calls.length = 0;
+    await press("ak:y");
+    check("saying yes wins the round", lastText().includes("I win") && !load(), lastText().slice(0, 40));
+    calls.length = 0;
+    await send(env, msgIn(AG, "akinator stop", { from: U }));
+    check("akinator stop with no game says there is none", lastText().includes("No Akinator game here yet"), lastText().slice(0, 40));
+  }
 
   // Mafia: roles stay private, the night and the vote resolve in order
   {
