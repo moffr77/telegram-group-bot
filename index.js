@@ -55,6 +55,7 @@ import { voiceClip, voiceClipCount } from "./voice.js";
 import { WRITE_TASKS } from "./writing.js";
 import { feedbackNote } from "./owner-note.js";
 import * as uno from "./uno.js";
+import * as mafia from "./mafia.js";
 import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
 import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
 
@@ -93,6 +94,7 @@ const HELP_TEXT = [
   "Tell the admin: feedback <your message>",
   "Invites and admin: referral · fsub @channel · export_users",
   "Cards: uno (then Join, Start, My hand) · uno play 3 · uno play 3 red · uno draw · uno stop",
+  "Group games: mafia (then Join, Start, My role) · mafia stop",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
@@ -1037,7 +1039,7 @@ const OPTIONAL_WORDS = new Set([
   "news", "stock", "recipe", "lyrics", "podcast", "anime", "steam", "nasa", "quake",
   "holiday", "sun", "distance", "map", "arxiv", "periodic", "ebook", "github", "graph",
   "imagine", "vision", "ocr",
-  "broadcast", "maintenance", "fsub", "referral", "export_users", "uno",
+  "broadcast", "maintenance", "fsub", "referral", "export_users", "uno", "mafia",
   "flag", "logo", "mathduel", "hangman", "wordchain",
   "pdf_chat", "exif", "burn", "fake_id", "tempmail",
 ]);
@@ -3674,6 +3676,239 @@ async function inRequiredChannel(env, channel, userId) {
 }
 
 
+// --- Mafia --------------------------------------------------------------------
+// Local rules (mafia.js). Every secret stays private: a role is chosen with a
+// button and answered with an alert only the presser sees, so the group never
+// learns who the mafia is. One KV key per chat, gone after half an hour idle.
+
+const mafiaKey = (chatId) => `maf:${chatId}`;
+const mafiaMemo = new Map();
+
+async function mafiaLoad(env, chatId) {
+  const game = (await storeGet(env, mafiaKey(chatId))) || mafiaMemo.get(String(chatId)) || null;
+  return game && !mafia.isStale(game) ? game : null;
+}
+
+async function mafiaSave(env, chatId, game) {
+  mafiaMemo.set(String(chatId), game);
+  await storePut(env, mafiaKey(chatId), game, 1800);
+}
+
+async function mafiaClear(env, chatId) {
+  mafiaMemo.delete(String(chatId));
+  await storePut(env, mafiaKey(chatId), null, 60).catch(() => {});
+}
+
+function roleSentence(role) {
+  if (role === "mafia") return "They were the mafia.";
+  if (role === "doctor") return "They were the doctor.";
+  if (role === "detective") return "They were the detective.";
+  return "They were a villager.";
+}
+
+function mafiaTable(game) {
+  if (game.phase === "lobby") {
+    const names = game.players.map((p) => escapeHtml(p.name)).join(", ");
+    return `<b>Mafia</b>\nPlayers (${game.players.length}): ${names}\nNeeds 4 to 10 players. Tap Join, then Start.`;
+  }
+  const living = mafia.alive(game).map((p) => escapeHtml(p.name)).join(", ");
+  const count = mafia.alive(game).length;
+  if (game.phase === "night") {
+    return `<b>Night ${game.round}</b>\nAlive (${count}): ${living}\nMafia: 🔪 · doctor: 💉 · detective: 🔍. Tap your own row, nobody else sees it.`;
+  }
+  return `<b>Vote ${game.round}</b>\nAlive (${count}): ${living}\nTap a name to vote. Everyone alive votes once.`;
+}
+
+function mafiaButtons(game) {
+  if (game.phase === "lobby") {
+    return [[{ text: "Join", callback_data: "mf:join" }, { text: "Start", callback_data: "mf:start" }]];
+  }
+  const rows = [];
+  if (game.phase === "night") {
+    for (const p of mafia.alive(game)) {
+      rows.push([
+        { text: `🔪 ${p.name}`, callback_data: `mf:k:${p.id}` },
+        { text: `💉 ${p.name}`, callback_data: `mf:d:${p.id}` },
+        { text: `🔍 ${p.name}`, callback_data: `mf:x:${p.id}` },
+      ]);
+    }
+  } else {
+    for (const p of mafia.alive(game)) rows.push([{ text: p.name, callback_data: `mf:v:${p.id}` }]);
+  }
+  rows.push([{ text: "My role", callback_data: "mf:role" }, { text: "Stop", callback_data: "mf:stop" }]);
+  return rows;
+}
+
+async function mafiaMorning(env, chatId, game) {
+  const out = mafia.resolveNight(game);
+  const win = mafia.winner(game);
+  const lines = [];
+  if (out.saved) lines.push("Morning. The doctor saved the target, so nobody died.");
+  else if (out.victim) lines.push(`Morning. ${escapeHtml(out.victim.name)} was killed.`, roleSentence(out.victim.role));
+  else lines.push("Morning. Nobody died.");
+  if (win) {
+    game.phase = "done";
+    await mafiaClear(env, chatId);
+    lines.push(win === "mafia" ? "The mafia wins." : "The villagers win.");
+    return { text: lines.join("\n") };
+  }
+  await mafiaSave(env, chatId, game);
+  lines.push(mafiaTable(game));
+  return { text: lines.join("\n"), buttons: mafiaButtons(game) };
+}
+
+async function mafiaAfterVote(env, chatId, game) {
+  const out = mafia.tally(game);
+  const win = mafia.winner(game);
+  const lines = [];
+  if (out.tie) lines.push("The vote was tied, so nobody left the table.");
+  else if (out.out) lines.push(`${escapeHtml(out.out.name)} was voted out.`, roleSentence(out.out.role));
+  else lines.push("Nobody was voted out.");
+  if (win) {
+    game.phase = "done";
+    await mafiaClear(env, chatId);
+    lines.push(win === "mafia" ? "The mafia wins." : "The villagers win.");
+    return { text: lines.join("\n") };
+  }
+  await mafiaSave(env, chatId, game);
+  lines.push(mafiaTable(game));
+  return { text: lines.join("\n"), buttons: mafiaButtons(game) };
+}
+
+async function mafiaAct(env, chatId, user, action, arg) {
+  const me = { id: user.id, name: displayName(user) };
+  let game = await mafiaLoad(env, chatId);
+
+  if (action === "new") {
+    if (game && game.phase !== "done") action = "join";
+    else {
+      game = mafia.createGame(me);
+      await mafiaSave(env, chatId, game);
+      return { text: mafiaTable(game), buttons: mafiaButtons(game) };
+    }
+  }
+  if (!game) return { alert: "No Mafia game here yet. Start one with mafia." };
+
+  if (action === "join") {
+    const out = mafia.join(game, me);
+    if (out.err === "started") return { alert: "The game already started." };
+    if (out.err === "full") return { alert: "The table is full." };
+    if (out.err === "joined") return { text: mafiaTable(game), buttons: mafiaButtons(game) };
+    await mafiaSave(env, chatId, game);
+    return { text: mafiaTable(game), buttons: mafiaButtons(game) };
+  }
+  if (action === "start") {
+    if (String(game.host) !== String(me.id)) return { alert: "Only the player who opened the table can start it." };
+    const out = mafia.start(game);
+    if (out.err === "few") return { alert: "You need at least 4 players." };
+    if (out.err) return { alert: "The game already started." };
+    await mafiaSave(env, chatId, game);
+    return { text: `${mafiaTable(game)}\nEveryone: tap My role to learn your part.`, buttons: mafiaButtons(game) };
+  }
+  if (action === "role") {
+    const player = mafia.playerOf(game, me.id);
+    if (!player) return { alert: "You are not in this game." };
+    if (game.phase === "lobby") return { alert: "The game has not started yet." };
+    const mine =
+      player.role === "mafia"
+        ? "You are the mafia."
+        : player.role === "doctor"
+          ? "You are the doctor."
+          : player.role === "detective"
+            ? "You are the detective."
+            : "You are a villager.";
+    const mates =
+      player.role === "mafia"
+        ? game.players.filter((q) => q.role === "mafia" && String(q.id) !== String(player.id)).map((q) => q.name)
+        : [];
+    return { alert: (mates.length ? `${mine}\nYour partner: ${mates.join(", ")}` : mine).slice(0, 190) };
+  }
+  if (action === "status") return { text: mafiaTable(game), buttons: mafiaButtons(game) };
+  if (action === "stop") {
+    const isHost = String(game.host) === String(me.id);
+    if (!isHost && !user.isAdmin) return { alert: "Only the host or an admin can close the table." };
+    await mafiaClear(env, chatId);
+    return { text: "Mafia closed." };
+  }
+  if (action === "leave") {
+    const out = mafia.leave(game, me.id);
+    if (out.err) return { alert: "You are not in this game." };
+    if (out.closed) {
+      await mafiaClear(env, chatId);
+      return { text: "Mafia closed: not enough players left." };
+    }
+    await mafiaSave(env, chatId, game);
+    return { text: `${escapeHtml(me.name)} left the table.\n${mafiaTable(game)}`, buttons: mafiaButtons(game) };
+  }
+  if (action === "kill" || action === "save" || action === "check") {
+    const kind = action === "kill" ? "k" : action === "save" ? "d" : "x";
+    const out = mafia.nightAct(game, me.id, kind, arg);
+    if (out.err === "phase") return { alert: "That move is not open now." };
+    if (out.err === "absent") return { alert: "You are not in this game." };
+    if (out.err === "dead") return { alert: "You are out of the game." };
+    if (out.err === "role") {
+      if (out.role === "mafia") return { alert: "You are not the mafia." };
+      if (out.role === "doctor") return { alert: "You are not the doctor." };
+      return { alert: "You are not the detective." };
+    }
+    if (out.err === "target") return { alert: "Pick a player who is still alive." };
+    if (out.err === "self") return { alert: "You cannot pick yourself." };
+    if (out.err === "done") return { alert: "You already chose tonight." };
+    const alert =
+      kind === "k"
+        ? `${out.target.name} will be visited tonight.`
+        : kind === "d"
+          ? `You will protect ${out.target.name} tonight.`
+          : out.target.role === "mafia"
+            ? `${out.target.name} is the mafia.`
+            : `${out.target.name} is not the mafia.`;
+    if (!out.ready) {
+      await mafiaSave(env, chatId, game);
+      return { alert };
+    }
+    const after = await mafiaMorning(env, chatId, game);
+    return { alert, ...after };
+  }
+  if (action === "vote") {
+    const out = mafia.vote(game, me.id, arg);
+    if (out.err === "phase") return { alert: "The vote is not open now." };
+    if (out.err === "absent") return { alert: "You are not in this game." };
+    if (out.err === "dead") return { alert: "You are out of the game." };
+    if (out.err === "target") return { alert: "Pick a player who is still alive." };
+    if (out.err === "done") return { alert: "You already voted." };
+    const alert = `Vote counted for ${out.target.name}.`;
+    if (!out.ready) {
+      await mafiaSave(env, chatId, game);
+      return { alert };
+    }
+    const after = await mafiaAfterVote(env, chatId, game);
+    return { alert, ...after };
+  }
+  return { alert: "Unknown Mafia command." };
+}
+
+async function mafiaCommand(message, env, args) {
+  const chatId = message.chat.id;
+  if (message.chat.type !== "group" && message.chat.type !== "supergroup") {
+    await tg.sendMessage(env, chatId, "Mafia needs a group with at least four players.", replyParams(message));
+    return;
+  }
+  const word = String(args || "").trim();
+  const first = word.split(/\s+/)[0].toLowerCase();
+  // Plain chat that merely starts with the word is not a command.
+  if (word && !/^(start|join|stop|status|leave)\b/i.test(word)) return;
+  let action = "new";
+  if (/^(start|join|stop|status|leave)$/.test(first)) action = first;
+  let isAdmin = false;
+  if (action === "stop") isAdmin = await requireAdmin(message, env).catch(() => false);
+  const out = await mafiaAct(env, chatId, { ...(message.from || {}), isAdmin }, action, "");
+  if (out.text) {
+    await tg.sendMessage(env, chatId, out.text, { parse_mode: "HTML", reply_markup: out.buttons ? { inline_keyboard: out.buttons } : undefined });
+  } else if (out.alert) {
+    await tg.sendMessage(env, chatId, out.alert, replyParams(message));
+  }
+}
+
 // --- Uno ----------------------------------------------------------------------
 // Local rules (uno.js), one KV key per chat that expires after half an hour of
 // silence, so an abandoned table can never lock a chat. No AI anywhere.
@@ -3918,6 +4153,11 @@ async function extrasCommand(name, message, env, args) {
     return true;
   }
 
+  if (name === "mafia") {
+    await mafiaCommand(message, env, args);
+    return true;
+  }
+
   if (name === "export_users") {
     if (!isGroup) {
       await tg.sendMessage(env, chatId, "These commands only work inside groups.", replyParams(message));
@@ -3955,7 +4195,7 @@ async function onCommand(message, env, text) {
     return;
   }
 
-  if (["broadcast", "maintenance", "fsub", "referral", "export_users", "uno"].includes(name)) {
+  if (["broadcast", "maintenance", "fsub", "referral", "export_users", "uno", "mafia"].includes(name)) {
     if (await extrasCommand(name, message, env, args)) return;
   }
 
@@ -6388,7 +6628,7 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "uno:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "uno:", "mf:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -6488,6 +6728,21 @@ async function handleCallback(query, env) {
     await tg.answerCallbackQuery(env, query.id, "Balances reset.");
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, target === "all" ? "Coin balances reset for the whole group." : "Coin balance reset for that member.");
+    }
+    return;
+  }
+
+  if (data.startsWith("mf:")) {
+    const from = query.from || {};
+    const parts = data.split(":");
+    const key = parts[1] || "";
+    const action = key === "k" ? "kill" : key === "d" ? "save" : key === "x" ? "check" : key === "v" ? "vote" : key;
+    let isAdmin = false;
+    if (action === "stop") isAdmin = isAdminMember(await getMember(env, chatId, from.id, tg.getChatMember).catch(() => null));
+    const out = await mafiaAct(env, chatId, { ...from, isAdmin }, action, parts[2] || "");
+    await tg.answerCallbackQuery(env, query.id, out.alert ? out.alert.slice(0, 190) : undefined, Boolean(out.alert));
+    if (out.text) {
+      await tg.sendMessage(env, chatId, out.text, { parse_mode: "HTML", reply_markup: out.buttons ? { inline_keyboard: out.buttons } : undefined }).catch(() => {});
     }
     return;
   }

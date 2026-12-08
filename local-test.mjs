@@ -2146,6 +2146,67 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
   }
 
 
+  // Mafia: roles stay private, the night and the vote resolve in order
+  {
+    const MG = { id: -1009090909090, type: "supergroup", title: "Mafia Group" };
+    const P = [901, 902, 903, 904, 905].map((id) => ({ id, first_name: `P${id}` }));
+    const who = (id) => P.find((p) => p.id === id);
+    const press = (data, from) =>
+      send(env, { update_id: (updateId += 1), callback_query: { id: `cb-maf-${updateId}`, from, data, message: { message_id: 1, chat: MG } } });
+    const alerts = () => callsOf("answerCallbackQuery").map((c) => c.payload.text || "");
+    const load = () => JSON.parse(kv._map.get(`maf:${MG.id}`) || "null");
+    calls.length = 0;
+    await send(env, msgIn(MG, "mafia", { from: P[0] }));
+    check("mafia opens a table with Join and Start", lastText().includes("Players (1)") && Boolean(callsOf("sendMessage").pop().payload.reply_markup), lastText().slice(0, 50));
+    for (const p of P.slice(1)) await press("mf:join", p);
+    check("five players sit at the table", (load() || {}).players.length === 5, String((load() || {}).players && load().players.length));
+    calls.length = 0;
+    await press("mf:start", P[1]);
+    check("only the host can start mafia", alerts().some((a) => a.includes("opened the table")), alerts().join("|"));
+    calls.length = 0;
+    await press("mf:start", P[0]);
+    let g = load();
+    const roles = g.players.map((p) => p.role).sort().join(",");
+    check("the deal is one mafia, a doctor, a detective and villagers", roles === "detective,doctor,mafia,villager,villager", roles);
+    check("the night opens after the deal", g.phase === "night" && g.round === 1, g.phase);
+    const mafiaP = g.players.find((p) => p.role === "mafia");
+    const doctor = g.players.find((p) => p.role === "doctor");
+    const detective = g.players.find((p) => p.role === "detective");
+    const villager = g.players.find((p) => p.role === "villager");
+    calls.length = 0;
+    await press("mf:role", who(mafiaP.id));
+    check("a role is told privately", alerts().some((a) => a.includes("You are the mafia")), alerts().join("|"));
+    check("the role never reaches the group", callsOf("sendMessage").length === 0);
+    calls.length = 0;
+    await press(`mf:k:${doctor.id}`, who(villager.id));
+    check("a villager cannot make the mafia's kill", alerts().some((a) => a.includes("not the mafia")), alerts().join("|"));
+    check("the refused kill changes nothing", load().night.kill === null, String(load().night.kill));
+    calls.length = 0;
+    await press(`mf:k:${villager.id}`, who(mafiaP.id));
+    check("the mafia picks a target privately", alerts().some((a) => a.includes("visited tonight")), alerts().join("|"));
+    check("the kill is not announced", callsOf("sendMessage").length === 0);
+    calls.length = 0;
+    await press(`mf:d:${villager.id}`, who(doctor.id));
+    check("the doctor protects the same player", alerts().some((a) => a.includes("protect")), alerts().join("|"));
+    calls.length = 0;
+    await press(`mf:x:${mafiaP.id}`, who(detective.id));
+    check("the detective learns who the mafia is", alerts().some((a) => a.includes("is the mafia")), alerts().join("|"));
+    check("the night closes and the morning is posted", lastText().includes("Morning") && lastText().includes("doctor saved"), lastText().slice(0, 70));
+    g = load();
+    check("the doctor's save keeps everyone alive and the vote opens", g.phase === "vote" && g.players.every((p) => p.alive), g.phase);
+    calls.length = 0;
+    for (const p of g.players) await press(`mf:v:${doctor.id}`, who(p.id));
+    check("the vote removes the player with most votes", lastText().includes("voted out") && lastText().includes("doctor"), lastText().slice(0, 80));
+    g = load();
+    check("a village death keeps the game going", g && g.phase === "night" && g.round === 2, g && g.phase);
+    calls.length = 0;
+    await press(`mf:v:${mafiaP.id}`, who(villager.id));
+    check("a vote outside the vote phase is refused", alerts().some((a) => a.includes("vote is not open")), alerts().join("|"));
+    calls.length = 0;
+    await send(env, msgIn(MG, "mafia stop", { from: P[0] }));
+    check("the host closes the mafia table", lastText().includes("Mafia closed") && !load(), lastText().slice(0, 30));
+  }
+
   // the uno rules on their own, where the deck is set by hand
   {
     const g = uno.createGame({ id: 1, name: "A" });
