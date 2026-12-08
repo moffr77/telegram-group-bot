@@ -53,10 +53,14 @@ import { PDF_ANSWER_PROMPT } from "./prompts.js";
 import { tt } from "./i18n-tools.js";
 import { voiceClip, voiceClipCount } from "./voice.js";
 import { WRITE_TASKS } from "./writing.js";
+import { feedbackNote } from "./owner-note.js";
 import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
 import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
 
 // Writing helpers: one prompt per command, answered in the chat language.
+// One feedback message per chat per ten minutes, in memory only: no KV write.
+const feedbackSeen = new Map();
+
 const TEXT_TASKS = {
   summarize: "Summarize the text below in three to six short bullet points. Keep the language of the text.",
   rewrite: "Rewrite the text below so it reads clearly and naturally. Keep the meaning and give only the rewritten text.",
@@ -85,6 +89,7 @@ const HELP_TEXT = [
   "Games: flag · logo · mathduel · hangman · wordchain",
   "Files: pdf_chat (reply to a PDF) · exif (reply to a photo) · burn (text that deletes itself) · fake_id · tempmail check",
   "Extras: filter add trigger | reply · role add 5 Regular · note save name | text · raid threshold 20 · dashboard · settings export",
+  "Tell the admin: feedback <your message>",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
@@ -1008,7 +1013,7 @@ const OPTIONAL_WORDS = new Set([
   "json", "base64", "pass", "color", "calc", "convert", "timezone", "qr",
   "define", "synonym", "wiki", "fact", "quote", "ip", "rdap", "ping", "status",
   "todo", "timer", "pomodoro",
-  "summarize", "rewrite", "grammar", "caption", "hashtags", "prompt", "email",
+  "summarize", "rewrite", "grammar", "caption", "hashtags", "prompt", "email", "feedback",
   "essay", "story", "poem", "roast", "dream", "code", "debug", "explain", "regex",
   "cite", "flashcard", "book", "idiom", "calories", "linux", "persona", "interview",
   "news", "stock", "recipe", "lyrics", "podcast", "anime", "steam", "nasa", "quake",
@@ -4059,6 +4064,46 @@ async function onCommand(message, env, text) {
     if (name === "quiz") return quizCommand(message, env, args, gameSettings);
     if (name === "game") return gameCommand(message, env, args, gameSettings);
     return challengeCommand(message, env, args, gameSettings);
+  }
+
+  if (name === "feedback") {
+    const note = String(args || "").trim();
+    if (!note) {
+      await tg.sendMessage(env, chatId, "Write your feedback after the command: feedback <text>", replyParams(message));
+      return;
+    }
+    const owner = String((env && env.OWNER_CHAT) || "");
+    if (!owner) {
+      await tg.sendMessage(env, chatId, "Feedback is not set up on this bot yet.", replyParams(message));
+      return;
+    }
+    const last = feedbackSeen.get(String(chatId)) || 0;
+    if (Date.now() - last < 10 * 60 * 1000) {
+      await tg.sendMessage(env, chatId, "One feedback message every ten minutes, please.", replyParams(message));
+      return;
+    }
+    const who = displayName(message.from || {});
+    const where = (message.chat && message.chat.title) || "private chat";
+    const sent = await tg
+      .sendMessage(
+        env,
+        owner,
+        feedbackNote({
+          who: escapeHtml(who),
+          id: (message.from || {}).id || "?",
+          where: escapeHtml(where),
+          chatId,
+          note: escapeHtml(note.slice(0, 1500)),
+        }),
+      )
+      .catch(() => null);
+    if (!sent) {
+      await tg.sendMessage(env, chatId, "Could not send that right now. Try again in a moment.", replyParams(message));
+      return;
+    }
+    feedbackSeen.set(String(chatId), Date.now());
+    await tg.sendMessage(env, chatId, "Thanks, that went to the admin.", replyParams(message));
+    return;
   }
 
   if (!adminCommands.has(name)) {    await tg.sendMessage(env, chatId, t(await chatLang(env, chatId), "err.unknown"), replyParams(message));
