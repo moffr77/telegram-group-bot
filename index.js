@@ -52,6 +52,7 @@ import { dmsToDeg, pdfToText, readExif } from "./extract.js";
 import { PDF_ANSWER_PROMPT } from "./prompts.js";
 import { tt } from "./i18n-tools.js";
 import { voiceClip, voiceClipCount } from "./voice.js";
+import { WRITE_TASKS } from "./writing.js";
 import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
 import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
 
@@ -66,6 +67,9 @@ const TEXT_TASKS = {
   prompt: "Improve the AI prompt below so it gets a sharper result. Give only the improved prompt.",
 };
 
+// The AI writing commands live in writing.js, where their prompts are not copy.
+Object.assign(TEXT_TASKS, WRITE_TASKS);
+
 const HELP_TEXT = [
   "<b>Astraea</b>",
   "Members: help · rules · report · rank · balance · daily · work · summary 20 · transcribe (reply to a voice note) · note <name> · afk · notify on",
@@ -73,6 +77,7 @@ const HELP_TEXT = [
   "Group: settings · welcome · setwelcome · antilink · antispam · anticaps · antiforward · servicemsgs · captcha · slowmode · lock · unlock · setrules · rulesgate",
   "AI and feeds: ask · translate · summary · ai on/off · aimod on/off · digest on/off · feed add @handle · feed broadcast on/off",
   "Writing (reply to a message or type the text after the command): summarize · rewrite · grammar · caption <topic> · hashtags <topic> · email <what you need> · prompt <your prompt>",
+  "Writing more: essay <topic> · story <topic> · poem <topic> · roast <name> · dream <text> · code <task> · debug <code> · explain <code> · regex <what> · cite <claim> · flashcard <text> · book <title> · idiom <phrase> · calories <food> · linux <task> · persona <who> <text> · interview <role>",
   "Tools: json · base64 [decode] <text> · pass 20 · color #ff8800 · calc 2^10+1 · convert 10 km mi · convert 100 usd egp · timezone Cairo · qr <text> · define <word> · synonym <word> · wiki <topic> · fact · quote · ip 8.8.8.8 · rdap example.com · ping · status",
   "Focus: todo · todo add buy milk · todo done 1 · todo del 2 · timer 10m · pomodoro",
   "Info: news [topic] · stock AAPL · recipe chicken · lyrics Artist - Title · steam · quake · holiday EG · sun Cairo, Egypt · distance Cairo, Egypt to Alexandria, Egypt · map Eiffel Tower · arxiv attention · periodic Fe · ebook pride and prejudice · github telegram bot · graph x^2-3x",
@@ -1003,7 +1008,9 @@ const OPTIONAL_WORDS = new Set([
   "json", "base64", "pass", "color", "calc", "convert", "timezone", "qr",
   "define", "synonym", "wiki", "fact", "quote", "ip", "rdap", "ping", "status",
   "todo", "timer", "pomodoro",
-  "summarize", "rewrite", "grammar", "caption", "hashtags",
+  "summarize", "rewrite", "grammar", "caption", "hashtags", "prompt", "email",
+  "essay", "story", "poem", "roast", "dream", "code", "debug", "explain", "regex",
+  "cite", "flashcard", "book", "idiom", "calories", "linux", "persona", "interview",
   "news", "stock", "recipe", "lyrics", "podcast", "anime", "steam", "nasa", "quake",
   "holiday", "sun", "distance", "map", "arxiv", "periodic", "ebook", "github", "graph",
   "imagine", "vision", "ocr",

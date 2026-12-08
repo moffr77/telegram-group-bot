@@ -14,8 +14,8 @@ def worker_tr(lines, tl):
     if not TTS_KEY:
         return None
     payload = json.dumps({"lang": tl, "lines": lines}).encode()
-    req = urllib.request.Request(f"{WORKER}/i18n-gen?key={TTS_KEY}", data=payload,
-                                 headers={"content-type": "application/json"})
+    req = urllib.request.Request(f"{WORKER}/i18n-gen", data=payload,
+                                 headers={"content-type": "application/json", "x-tts-key": TTS_KEY})
     try:
         with urllib.request.urlopen(req, timeout=25) as res:
             data = json.loads(res.read().decode())
