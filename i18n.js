@@ -684,5 +684,7 @@ export function langKeyboard(current) {
 export function aiLanguageLine(code) {
   const meta = langMeta(code);
   if (!meta || meta.code === "en") return "";
-  return `Answer in ${meta.label} (${meta.native}). Keep the same voice and length rules.`;
+  // The chat language is the default, not a cage: a message written in another
+  // language is answered in that language.
+  return `Answer in ${meta.label} (${meta.native}) unless the last message is clearly written in another language; then answer in that language. Keep the same voice and length rules.`;
 }
