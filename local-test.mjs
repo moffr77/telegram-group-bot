@@ -90,7 +90,7 @@ function installFetchMock(realFetch) {
       }
       return jsonResponse({
         model: payload.model,
-        choices: [{ message: { role: "assistant", content: `رد من Groq (${payload.model})` } }],
+        choices: [{ message: { role: "assistant", content: `Reply from Groq (${payload.model})` } }],
       });
     }
 
@@ -99,7 +99,7 @@ function installFetchMock(realFetch) {
       aiCalls.push({ provider: "gemini", model: url, hasKey: Boolean(init.headers["x-goog-api-key"]), body: payload });
       if (geminiBehaviour === "down") return jsonResponse({ error: { message: "quota" } }, 429);
       return jsonResponse({
-        candidates: [{ content: { parts: [{ text: "رد من Gemini" }] } }],
+        candidates: [{ content: { parts: [{ text: "Reply from Gemini" }] } }],
       });
     }
 
@@ -225,7 +225,7 @@ const baseEnv = {
 {
   calls.length = 0;
   await send(baseEnv, message("/ban 444"));
-  check("non-admin gets refused", lastText().includes("للأدمن"), lastText().slice(0, 40));
+  check("non-admin gets refused", lastText().includes("admins only"), lastText().slice(0, 40));
   check("non-admin ban did not call banChatMember", callsOf("banChatMember").length === 0);
 }
 
@@ -235,7 +235,7 @@ const baseEnv = {
   await send(baseEnv, message("شوفوا اللينك ده https://spam.example.com/x"));
   check("link is deleted", callsOf("deleteMessage").length === 1);
   const text = lastText();
-  check("member is warned", text.includes("لينك") && text.includes("تحذير"), text.slice(0, 80));
+  check("member is warned", text.includes("Links are not allowed") && text.includes("warning"), text.slice(0, 80));
 }
 
 // 7. escalation: mute on the third strike, ban on the fifth
@@ -261,7 +261,7 @@ const baseEnv = {
   await send(baseEnv, message("/ask يعني ايه DNS؟", { from: { id: MEMBER_ID, first_name: "Member" } }));
   const groq = aiCalls.find((c) => c.provider === "groq");
   check("/ask calls Groq first", Boolean(groq) && groq.auth === "Bearer gsk_test_key", groq ? groq.model : "no groq call");
-  check("/ask replies with the model answer", lastText().includes("رد من Groq"), lastText().slice(0, 40));
+  check("/ask replies with the model answer", lastText().includes("Reply from Groq"), lastText().slice(0, 40));
 }
 
 // 10. Groq model fallback when a model id is gone
@@ -301,12 +301,12 @@ const baseEnv = {
   }
   calls.length = 0;
   await send(baseEnv, message("/summary", { from: { id: ADMIN_ID, first_name: "Admin" } }));
-  check("/summary replies with a summary", lastText().includes("ملخص آخر"), lastText().slice(0, 40));
+  check("/summary replies with a summary", lastText().includes("Summary of the last"), lastText().slice(0, 40));
   const prompt = JSON.stringify(aiCalls[0] ? aiCalls[0].body : {});
   check("/summary prompt carries the logged messages", prompt.includes("خطة الأسبوع"), prompt.slice(0, 60));
 }
 
-// 13. everything down -> clear Arabic error, not silence
+// 13. everything down -> clear English error, not silence
 {
   calls.length = 0;
   groqBehaviour = "down";
@@ -314,7 +314,7 @@ const baseEnv = {
   const envNoKeyless = { ...baseEnv };
   await send(envNoKeyless, message("/ask سؤال والبوت واقع", { from: { id: 226, first_name: "Asker4" } }));
   const text = lastText();
-  check("all providers down -> clear Arabic error", text.includes("مش متاحة") || text.includes("جرّب بعد دقيقة"), text.slice(0, 60));
+  check("all providers down -> clear English error", text.includes("unavailable") || text.includes("Try again"), text.slice(0, 60));
   groqBehaviour = "ok";
   geminiBehaviour = "ok";
 }
@@ -369,7 +369,7 @@ if (!OFFLINE) {
   } else if (/[\u0600-\u06FF]/.test(text)) {
     check("keyless route answers live with no keys", text.length > 10, `${elapsed}ms: ${text.slice(0, 70).replace(/\n/g, " ")}`);
   } else {
-    console.log(`INFO  keyless route answered, but not in Arabic (${elapsed}ms): ${text.slice(0, 70)}`);
+    console.log(`INFO  keyless route answered (keyless fallback) (${elapsed}ms): ${text.slice(0, 70)}`);
   }
 }
 
