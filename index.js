@@ -54,6 +54,7 @@ import { tt } from "./i18n-tools.js";
 import { voiceClip, voiceClipCount } from "./voice.js";
 import { WRITE_TASKS } from "./writing.js";
 import { feedbackNote } from "./owner-note.js";
+import * as uno from "./uno.js";
 import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
 import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
 
@@ -91,6 +92,7 @@ const HELP_TEXT = [
   "Extras: filter add trigger | reply · role add 5 Regular · note save name | text · raid threshold 20 · dashboard · settings export",
   "Tell the admin: feedback <your message>",
   "Invites and admin: referral · fsub @channel · export_users",
+  "Cards: uno (then Join, Start, My hand) · uno play 3 · uno play 3 red · uno draw · uno stop",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
@@ -1035,7 +1037,7 @@ const OPTIONAL_WORDS = new Set([
   "news", "stock", "recipe", "lyrics", "podcast", "anime", "steam", "nasa", "quake",
   "holiday", "sun", "distance", "map", "arxiv", "periodic", "ebook", "github", "graph",
   "imagine", "vision", "ocr",
-  "broadcast", "maintenance", "fsub", "referral", "export_users",
+  "broadcast", "maintenance", "fsub", "referral", "export_users", "uno",
   "flag", "logo", "mathduel", "hangman", "wordchain",
   "pdf_chat", "exif", "burn", "fake_id", "tempmail",
 ]);
@@ -3671,6 +3673,165 @@ async function inRequiredChannel(env, channel, userId) {
   return ok;
 }
 
+
+// --- Uno ----------------------------------------------------------------------
+// Local rules (uno.js), one KV key per chat that expires after half an hour of
+// silence, so an abandoned table can never lock a chat. No AI anywhere.
+
+const unoKey = (chatId) => `uno:${chatId}`;
+const unoMemo = new Map();
+
+async function unoLoad(env, chatId) {
+  const game = (await storeGet(env, unoKey(chatId))) || unoMemo.get(String(chatId)) || null;
+  return game && !uno.isStale(game) ? game : null;
+}
+
+async function unoSave(env, chatId, game) {
+  unoMemo.set(String(chatId), game);
+  await storePut(env, unoKey(chatId), game, 1800);
+}
+
+async function unoClear(env, chatId) {
+  unoMemo.delete(String(chatId));
+  await storePut(env, unoKey(chatId), null, 60).catch(() => {});
+}
+
+function unoButtons(game) {
+  if (game.phase === "lobby") return [[{ text: "Join", callback_data: "uno:join" }, { text: "Start", callback_data: "uno:start" }]];
+  return [[{ text: "My hand", callback_data: "uno:hand" }, { text: "Draw a card", callback_data: "uno:draw" }]];
+}
+
+function unoTable(game) {
+  const names = game.players.map((p) => escapeHtml(p.name));
+  if (game.phase === "lobby") return `<b>Uno</b>\nPlayers (${names.length}): ${names.join(", ")}\nWaiting for 2 to ${uno.MAX_PLAYERS} players. Tap Join, then Start.`;
+  const counts = game.players.map((p) => `${escapeHtml(p.name)} ${p.hand.length}`).join(" · ");
+  return `<b>Uno</b>\nTop card: ${uno.label(game.top)} (${uno.colorEmoji(game.color)})\nCards: ${counts}\nPlaying now: <b>${escapeHtml(uno.current(game).name)}</b>\nPlay with: uno play 3 (the card number from My hand). Wilds need a colour: uno play 3 red`;
+}
+
+// One entry point for the command and the buttons. Returns what to say in the
+// chat and, for hand and refusals, a private alert text.
+async function unoAct(env, chatId, user, action, arg) {
+  const me = { id: user.id, name: displayName(user) };
+  let game = await unoLoad(env, chatId);
+
+  if (action === "new") {
+    if (game && game.phase === "play") return { alert: "A game is already running here. Use uno status." };
+    if (!game || game.phase === "done") {
+      game = uno.createGame(me);
+      await unoSave(env, chatId, game);
+      return { text: unoTable(game), buttons: unoButtons(game) };
+    }
+    action = "join";
+  }
+  if (!game) return { alert: "No Uno game here yet. Start one with uno." };
+
+  if (action === "join") {
+    const out = uno.join(game, me);
+    if (out.err === "started") return { alert: "The game already started." };
+    if (out.err === "joined") return { text: unoTable(game), buttons: unoButtons(game) };
+    if (out.err === "full") return { alert: "The table is full." };
+    await unoSave(env, chatId, game);
+    return { text: unoTable(game), buttons: unoButtons(game) };
+  }
+  if (action === "start") {
+    if (String(game.host) !== String(me.id)) return { alert: "Only the player who opened the table can start it." };
+    const out = uno.start(game);
+    if (out.err === "few") return { alert: "You need at least 2 players." };
+    if (out.err) return { alert: "The game already started." };
+    await unoSave(env, chatId, game);
+    return { text: `${unoTable(game)}\nEveryone: tap My hand to see your cards.`, buttons: unoButtons(game) };
+  }
+  if (action === "status") return { text: unoTable(game), buttons: unoButtons(game) };
+  if (action === "hand") {
+    const player = game.players.find((p) => String(p.id) === String(me.id));
+    if (!player) return { alert: "You are not in this game." };
+    if (game.phase === "lobby") return { alert: "The game has not started yet." };
+    return { alert: uno.handText(player).slice(0, 195) };
+  }
+  if (action === "stop" || action === "leave") {
+    const isHost = String(game.host) === String(me.id);
+    if (action === "stop" && !isHost && !user.isAdmin) return { alert: "Only the host or an admin can close the table." };
+    if (action === "leave") {
+      const out = uno.leave(game, me.id);
+      if (out.err) return { alert: "You are not in this game." };
+      if (out.closed || !game.players.length) {
+        await unoClear(env, chatId);
+        return { text: "Uno closed: not enough players left." };
+      }
+      await unoSave(env, chatId, game);
+      return { text: `${escapeHtml(me.name)} left the table.\n${unoTable(game)}`, buttons: unoButtons(game) };
+    }
+    await unoClear(env, chatId);
+    return { text: "Uno closed." };
+  }
+  if (action === "draw") {
+    const out = uno.drawTurn(game, me.id);
+    if (out.err === "idle") return { alert: "The game has not started." };
+    if (out.err === "turn") return { alert: "Not your turn." };
+    await unoSave(env, chatId, game);
+    return { text: `${escapeHtml(me.name)} drew a card. Now: <b>${escapeHtml(out.next.name)}</b>\n${unoTable(game)}`, buttons: unoButtons(game), alert: out.card ? `You drew ${uno.label(out.card)}` : undefined };
+  }
+  if (action === "play") {
+    const parts = String(arg || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const idx = Number(parts[0]);
+    const colour = uno.COLOR_WORDS[parts[1] || ""];
+    const out = uno.play(game, me.id, idx, colour);
+    if (out.err === "idle") return { alert: "The game has not started." };
+    if (out.err === "turn") return { alert: "Not your turn." };
+    if (out.err === "card") return { alert: "No card with that number. Tap My hand." };
+    if (out.err === "nomatch") return { alert: `${uno.label(out.card)} does not match ${uno.label(game.top)} (${uno.colorEmoji(game.color)}).` };
+    if (out.err === "color") return { alert: "Pick a colour: uno play 3 red, yellow, green or blue." };
+    if (out.winner) {
+      await unoClear(env, chatId);
+      return { text: `${escapeHtml(me.name)} played ${uno.label(out.card)} and wins Uno! 🎉`, winner: me };
+    }
+    await unoSave(env, chatId, game);
+    const lines = [`${escapeHtml(me.name)} played ${uno.label(out.card)}${out.card[0] === "W" ? ` and chose ${uno.colorEmoji(out.color)}` : ""}.`];
+    if (out.uno) lines.push("UNO! One card left.");
+    if (out.effect === "draw2" || out.effect === "draw4") lines.push(`${escapeHtml(out.victim.name)} draws ${out.effect === "draw2" ? 2 : 4} and loses the turn.`);
+    if (out.effect === "skip") lines.push(`${escapeHtml(out.victim.name)} is skipped.`);
+    if (out.effect === "reverse") lines.push("Direction reversed.");
+    lines.push(unoTable(game));
+    return { text: lines.join("\n"), buttons: unoButtons(game) };
+  }
+  return { alert: "Unknown Uno command." };
+}
+
+async function unoCommand(message, env, args) {
+  const chatId = message.chat.id;
+  if (message.chat.type !== "group" && message.chat.type !== "supergroup") {
+    await tg.sendMessage(env, chatId, "Uno needs a group with at least two players.", replyParams(message));
+    return;
+  }
+  const word = String(args || "").trim();
+  const first = word.split(/\s+/)[0].toLowerCase();
+  let action = "new";
+  let arg = "";
+  // Plain chat that merely starts with the word is not a command.
+  if (word && !/^(start|join|draw|hand|status|stop|leave|play|\d+)\b/i.test(word)) return;
+  if (/^(start|join|draw|hand|status|stop|leave)$/.test(first)) action = first;
+  else if (first === "play") {
+    action = "play";
+    arg = word.slice(4).trim();
+  } else if (/^\d+$/.test(first)) {
+    action = "play";
+    arg = word;
+  }
+  let isAdmin = false;
+  if (action === "stop") isAdmin = await requireAdmin(message, env).catch(() => false);
+  const out = await unoAct(env, chatId, { ...(message.from || {}), isAdmin }, action, arg);
+  if (out.text) {
+    await tg.sendMessage(env, chatId, out.text, { parse_mode: "HTML", reply_markup: out.buttons ? { inline_keyboard: out.buttons } : undefined });
+  } else if (out.alert) {
+    await tg.sendMessage(env, chatId, out.alert, replyParams(message));
+  }
+  if (out.winner) await awardUnoWin(env, chatId, message.from || {});
+}
+
+async function awardUnoWin(env, chatId, user) {
+  await ecoAdd(env, chatId, user, 25).catch(() => {});
+}
+
 async function extrasCommand(name, message, env, args) {
   const chatId = message.chat.id;
   const isGroup = message.chat.type === "group" || message.chat.type === "supergroup";
@@ -3752,6 +3913,11 @@ async function extrasCommand(name, message, env, args) {
     return true;
   }
 
+  if (name === "uno") {
+    await unoCommand(message, env, args);
+    return true;
+  }
+
   if (name === "export_users") {
     if (!isGroup) {
       await tg.sendMessage(env, chatId, "These commands only work inside groups.", replyParams(message));
@@ -3789,7 +3955,7 @@ async function onCommand(message, env, text) {
     return;
   }
 
-  if (["broadcast", "maintenance", "fsub", "referral", "export_users"].includes(name)) {
+  if (["broadcast", "maintenance", "fsub", "referral", "export_users", "uno"].includes(name)) {
     if (await extrasCommand(name, message, env, args)) return;
   }
 
@@ -6222,7 +6388,7 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "uno:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -6322,6 +6488,20 @@ async function handleCallback(query, env) {
     await tg.answerCallbackQuery(env, query.id, "Balances reset.");
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, target === "all" ? "Coin balances reset for the whole group." : "Coin balance reset for that member.");
+    }
+    return;
+  }
+
+  if (data.startsWith("uno:")) {
+    const from = query.from || {};
+    let isAdmin = false;
+    const action = data.slice(4);
+    if (action === "stop") isAdmin = isAdminMember(await getMember(env, chatId, from.id, tg.getChatMember).catch(() => null));
+    const out = await unoAct(env, chatId, { ...from, isAdmin }, action, "");
+    await tg.answerCallbackQuery(env, query.id, out.alert ? out.alert.slice(0, 190) : undefined, Boolean(out.alert && action === "hand"));
+    if (out.text) {
+      await tg.sendMessage(env, chatId, out.text, { parse_mode: "HTML", reply_markup: out.buttons ? { inline_keyboard: out.buttons } : undefined }).catch(() => {});
+      if (out.winner) await awardUnoWin(env, chatId, from);
     }
     return;
   }

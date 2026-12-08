@@ -9,6 +9,7 @@
 
 import http from "node:http";
 import worker from "./index.js";
+import * as uno from "./uno.js";
 
 const OFFLINE = process.argv.includes("--offline");
 const ADMIN_ID = 111;
@@ -1758,6 +1759,69 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
   await send(env, msgIn(dm, answer, { from: MEMBER }));
   check("solving the scramble in the DM wins", lastText().includes(answer) && Boolean(callsOf("sendMessage").pop().payload.reply_markup), lastText().slice(0, 60));
 
+  // Uno: two players, buttons for join/start/hand, plays by number, a stale-table guard
+  {
+    const UG = { id: -1007070707070, type: "supergroup", title: "Uno Group" };
+    const P1 = { id: 801, first_name: "Ana" };
+    const P2 = { id: 802, first_name: "Omar" };
+    const press = (data, from) =>
+      send(env, { update_id: (updateId += 1), callback_query: { id: `cb-uno-${updateId}`, from, data, message: { message_id: 1, chat: UG } } });
+    const alerts = () => callsOf("answerCallbackQuery").map((c) => c.payload.text || "");
+    calls.length = 0;
+    await send(env, msgIn(UG, "uno momento", { from: P1 }));
+    check("chat that merely starts with uno opens nothing", callsOf("sendMessage").length === 0);
+    await send(env, msgIn(UG, "uno", { from: P1 }));
+    check("uno opens a table with Join and Start", lastText().includes("Players (1)") && Boolean(callsOf("sendMessage").pop().payload.reply_markup), lastText().slice(0, 50));
+    calls.length = 0;
+    await press("uno:start", P1);
+    check("starting alone is refused", alerts().some((a) => a.includes("at least 2")), alerts().join("|"));
+    await press("uno:join", P2);
+    calls.length = 0;
+    await press("uno:start", P2);
+    check("only the host can start", alerts().some((a) => a.includes("opened the table")), alerts().join("|"));
+    calls.length = 0;
+    await press("uno:start", P1);
+    check("the host starts the game", lastText().includes("Top card") && lastText().includes("Playing now"), lastText().slice(0, 60));
+    let g = JSON.parse(kv._map.get(`uno:${UG.id}`));
+    check("each player was dealt seven cards", g.players.every((p) => p.hand.length === 7) && g.deck.length === 108 - 14 - 1, `${g.deck.length} in deck`);
+    const total = (x) => x.players.reduce((n, p) => n + p.hand.length, 0) + x.deck.length + x.discard.length;
+    check("all 108 cards are accounted for", total(g) === 108, String(total(g)));
+    calls.length = 0;
+    await press("uno:hand", P2 === g.players[g.turn] ? P1 : P2);
+    check("a hand is shown as a private alert, not in the chat", callsOf("answerCallbackQuery").some((c) => c.payload.show_alert === true && /1:/.test(c.payload.text || "")) && callsOf("sendMessage").length === 0);
+    const waiting = g.turn === 0 ? P2 : P1;
+    const mover = g.turn === 0 ? P1 : P2;
+    calls.length = 0;
+    await send(env, msgIn(UG, "uno play 1", { from: waiting }));
+    check("playing out of turn is refused", lastText().includes("Not your turn"), lastText().slice(0, 40));
+    const mine = g.players[g.turn];
+    let at = mine.hand.findIndex((c) => (c[0] === "W" || c[0] === g.color || c.slice(1) === g.top.slice(1)) && c[0] !== "W");
+    calls.length = 0;
+    if (at >= 0) {
+      const before = JSON.parse(kv._map.get(`uno:${UG.id}`)).players.find((p) => p.id === mover.id).hand.length;
+      await send(env, msgIn(UG, `uno play ${at + 1}`, { from: mover }));
+      g = JSON.parse(kv._map.get(`uno:${UG.id}`));
+      check("a legal card leaves the hand and the table moves on", g.players.find((p) => p.id === mover.id).hand.length === before - 1 && lastText().includes("played"), lastText().slice(0, 70));
+    } else {
+      await send(env, msgIn(UG, "uno draw", { from: mover }));
+      g = JSON.parse(kv._map.get(`uno:${UG.id}`));
+      check("drawing adds a card and passes the turn", g.players.find((p) => p.id === mover.id).hand.length === 8 && lastText().includes("drew"), lastText().slice(0, 70));
+    }
+    check("cards are still all there after a move", total(g) === 108, String(total(g)));
+    calls.length = 0;
+    await send(env, msgIn(UG, "uno play 99", { from: g.players[g.turn] }));
+    check("a card number that does not exist is refused", lastText().includes("No card with that number"), lastText().slice(0, 40));
+    // an abandoned table expires by itself
+    g.at = Date.now() - 31 * 60 * 1000;
+    kv._map.set(`uno:${UG.id}`, JSON.stringify(g));
+    calls.length = 0;
+    await send(env, msgIn(UG, "uno", { from: P2 }));
+    check("a table idle for half an hour is gone and a new one opens", lastText().includes("Players (1)"), lastText().slice(0, 50));
+    calls.length = 0;
+    await send(env, msgIn(UG, "uno stop", { from: P2 }));
+    check("the host closes the table", lastText().includes("Uno closed") && !JSON.parse(kv._map.get(`uno:${UG.id}`) || "null"), lastText().slice(0, 30));
+  }
+
   // a quiz answer now registers: the right option is stored under the message id
   calls.length = 0;
   await send(env, msgIn(GROUP3, "quiz", { from: MEMBER }));
@@ -2079,6 +2143,30 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
     const dailyWrites = kv._ops.put - b2.put;
     check("a command that changes state writes once", dailyWrites <= 1, `${dailyWrites} writes`);
     console.log(`   KV per ${plain} plain messages: ${writes} writes, ${reads} reads, ${lists} lists`);
+  }
+
+
+  // the uno rules on their own, where the deck is set by hand
+  {
+    const g = uno.createGame({ id: 1, name: "A" });
+    uno.join(g, { id: 2, name: "B" });
+    uno.start(g);
+    g.players[0].hand = ["W", "R5"];
+    g.top = "R5";
+    g.color = "R";
+    g.turn = 0;
+    check("a wild card needs a colour", uno.play(g, 1, 1, "").err === "color");
+    const out = uno.play(g, 1, 1, "G");
+    check("a wild card takes the chosen colour", out.ok && out.color === "G" && g.players[0].hand.length === 1);
+    const two = uno.createGame({ id: 1, name: "A" });
+    uno.join(two, { id: 2, name: "B" });
+    uno.start(two);
+    two.players[0].hand = ["GR", "G5"];
+    two.top = "G5";
+    two.color = "G";
+    two.turn = 0;
+    const rev = uno.play(two, 1, 1, "");
+    check("a reverse with two players skips instead of reversing", rev.effect === "skip" && two.turn === 0);
   }
 
 server.close();

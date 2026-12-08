@@ -98,11 +98,12 @@ export async function sendChatAction(env, chatId, action = "typing") {
   }
 }
 
-export async function answerCallbackQuery(env, callbackQueryId, text) {
+export async function answerCallbackQuery(env, callbackQueryId, text, showAlert = false) {
   try {
     await api(env, "answerCallbackQuery", {
       callback_query_id: callbackQueryId,
       ...(text ? { text } : {}),
+      ...(showAlert ? { show_alert: true } : {}),
     });
   } catch {
     // Ignore.
