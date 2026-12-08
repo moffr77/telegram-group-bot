@@ -231,6 +231,11 @@ export async function runWatchdog({ cfg, telegram, store, localState, log = () =
       return report;
     }
 
+    // The counters are saved before the repair below, because a repair that
+    // throws must not cost us the count: without it a dead primary never adds
+    // up to the two failed probes that move the webhook.
+    await persist();
+
     // No flip due. Still make sure nobody else moved the webhook underneath us.
     if (targetUrl) {
       const info = await telegram.getWebhookInfo();
@@ -244,7 +249,6 @@ export async function runWatchdog({ cfg, telegram, store, localState, log = () =
         log(`watchdog: repaired the webhook back to ${targetUrl}`);
       }
     }
-    await persist();
   } catch (err) {
     report.ok = false;
     report.error = String((err && err.message) || err);
