@@ -617,6 +617,67 @@ if (!OFFLINE) {
   calls.length = 0;
   await send(baseEnv, message("shorten notalink", { from: { id: MEMBER_ID, first_name: "Member" } }));
   check("shorten rejects a non-link", lastText().includes("full link"), lastText().slice(0, 50));
+
+  // 22. economy admin controls, work and shop
+  calls.length = 0;
+  await send(baseEnv, message("give 100", { from: { id: ADMIN_ID, first_name: "Admin" }, extra: { reply_to_message: { message_id: 9, from: { id: MEMBER_ID, first_name: "Member" } } } }));
+  check("give adds coins for an admin", lastText().includes("(+100)"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("give 100", { from: { id: MEMBER_ID, first_name: "Member" }, extra: { reply_to_message: { message_id: 9, from: { id: ADMIN_ID, first_name: "Admin" } } } }));
+  check("give is admins only", lastText().includes("admins only"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("resetbal", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("resetbal is admins only", lastText().includes("admins only"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("resetbal", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const rbMsg = callsOf("sendMessage").pop();
+  check("resetbal asks for confirmation", Boolean(rbMsg && rbMsg.payload.reply_markup) && lastText().includes("everyone in this group"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, {
+    update_id: (updateId += 1),
+    callback_query: {
+      id: `cb-rb-${updateId}`,
+      from: { id: ADMIN_ID, first_name: "Admin" },
+      data: "rb:yes:all:111",
+      message: { message_id: 403, chat: { id: GROUP_ID, type: "supergroup" } },
+    },
+  });
+  check("resetbal confirm answers and edits", callsOf("answerCallbackQuery").length === 1 && callsOf("editMessageText").length === 1,
+    `${callsOf("answerCallbackQuery").length} answers / ${callsOf("editMessageText").length} edits`);
+
+  calls.length = 0;
+  await send(baseEnv, message("balance", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("balance is zero after the reset", lastText().includes("0 coins"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("work", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("work pays coins", lastText().includes("coins for the shift"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("work", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("work has a cooldown", lastText().includes("still resting"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("shop add vip 500", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("shop add stores an item", lastText().includes("Added vip"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("shop", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("shop lists the item", lastText().includes("vip") && lastText().includes("500"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("buy vip", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("buy refuses when coins are short", lastText().includes("You need 500 coins"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("shop add vip 5", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  calls.length = 0;
+  await send(baseEnv, message("buy vip", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("buy completes when coins are enough", lastText().includes("bought vip"), lastText().slice(0, 70));
 }
 
 server.close();
