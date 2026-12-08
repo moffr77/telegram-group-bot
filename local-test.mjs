@@ -1636,7 +1636,12 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
   check("the guess game starts with the range and the tries", lastText().includes("1 and 100") && lastText().includes("7"), lastText().slice(0, 70));
   const gnKey = `gn:${GROUP3_ID}:${MEMBER_ID}`;
   const secret = JSON.parse(kv._map.get(gnKey) || "{}").secret;
-  check("the secret stays in KV, not in the message", Boolean(secret) && !lastText().includes(String(secret)), String(secret));
+  // The start line prints the range and the tries count, so those numbers are in
+  // the text on purpose. Any other number in it would be the answer leaking.
+  const startText = lastText();
+  const printedOnPurpose = new Set([1, 100, 7]); // range 1..100, seven tries
+  const leaked = (startText.match(/\d+/g) || []).map(Number).some((n) => n === Number(secret) && !printedOnPurpose.has(n));
+  check("the secret stays in KV, not in the message", Boolean(secret) && !leaked, String(secret));
 
   calls.length = 0;
   await send(env, msgIn(GROUP3, String(secret === 1 ? 100 : 1), { from: MEMBER }));
