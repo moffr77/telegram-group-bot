@@ -62,7 +62,8 @@ const HELP_TEXT = [
   "/poll Question | option | option",
   "",
   "",
-  "Economy: /daily /balance /pay 20 (as a reply) /top",
+  "Economy: /daily /work /balance /pay 20 (as a reply) /top /shop /buy role",
+  "Economy (admins): /give 50 (as a reply) /resetbal (reply or whole group, asks first) /shop add vip 500",
   "Games: /ttt (reply to a member) /rps /trivia",
   "Fun: /truth /dare /meme /joke /ship name | name",
   "Tools: /weather Cairo /crypto btc /shorten link /userinfo /serverinfo",
@@ -561,9 +562,9 @@ const NAKED_WORDS = new Set([
   "start", "help", "id", "settings", "welcome", "antilink", "antispam", "words", "stats",
   "rules", "report", "ai", "leaderboard", "lock", "unlock", "ticket", "rank", "rep",
   "daily", "balance", "wallet", "top", "ttt", "rps", "trivia", "truth", "dare", "meme",
-  "joke", "userinfo", "whois", "serverinfo", "groupinfo",
+  "joke", "userinfo", "whois", "serverinfo", "groupinfo", "resetbal", "work",
 ]);
-const OPTIONAL_WORDS = new Set(["ship", "pay", "weather", "crypto", "shorten", "short"]);
+const OPTIONAL_WORDS = new Set(["ship", "pay", "weather", "crypto", "shorten", "short", "give", "shop", "buy"]);
 const FREETEXT_WORDS = new Set([
   "clear", "slowmode", "logs", "poll", "suggest", "remind",
   "ask", "translate", "setwelcome", "setrules", "allow", "unallow", "addword", "delword",
@@ -1118,6 +1119,143 @@ async function serverInfoCommand(message, env, chatId) {
   ];
   await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
 }
+// --- admin control of the economy, work and shop -----------------------------
+async function ecoReset(env, chatId, targetId) {
+  const eco = await ecoGet(env, chatId);
+  if (targetId) {
+    delete eco.users[String(targetId)];
+  } else {
+    eco.users = {};
+  }
+  await storePut(env, `eco:${chatId}`, eco);
+}
+
+async function giveCommand(message, env, chatId, args) {
+  if (!(await requireAdmin(message, env))) {
+    await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+    return;
+  }
+  const target = message.reply_to_message && message.reply_to_message.from;
+  const amount = Math.floor(Number(String(args || "").split(/\s+/)[0]));
+  if (!target) {
+    await tg.sendMessage(env, chatId, "Reply to the member and send: give 50", replyParams(message));
+    return;
+  }
+  if (!Number.isFinite(amount) || amount <= 0) {
+    await tg.sendMessage(env, chatId, "Give a positive whole number of coins, e.g. give 50.", replyParams(message));
+    return;
+  }
+  const rec = await ecoAdd(env, chatId, target, amount);
+  await tg.sendMessage(env, chatId, `${displayName(target)} now has ${rec.coins} coins (+${amount}).`, replyParams(message));
+}
+
+async function resetBalCommand(message, env, chatId) {
+  if (!(await requireAdmin(message, env))) {
+    await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+    return;
+  }
+  const target = message.reply_to_message && message.reply_to_message.from;
+  const label = target ? displayName(target) : "everyone in this group";
+  const payload = target ? String(target.id) : "all";
+  await tg.sendMessage(env, chatId, `Reset the coin balance of ${escapeHtml(label)}?`, {
+    parse_mode: "HTML",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "Reset", callback_data: `rb:yes:${payload}:${message.from.id}` },
+          { text: "Cancel", callback_data: "rb:no" },
+        ],
+      ],
+    },
+    ...replyParams(message),
+  });
+}
+
+async function workCommand(message, env, chatId) {
+  const eco = await ecoGet(env, chatId);
+  const id = String(message.from.id);
+  const rec = eco.users[id] || { name: displayName(message.from), coins: 0, lastDaily: 0 };
+  const wait = 60 * 60 * 1000 - (Date.now() - Number(rec.lastWork || 0));
+  if (wait > 0) {
+    const minutes = Math.max(1, Math.ceil(wait / 60000));
+    await tg.sendMessage(env, chatId, `You are still resting. Work again in about ${minutes} min.`, replyParams(message));
+    return;
+  }
+  const pay = 10 + Math.floor(Math.random() * 21);
+  rec.lastWork = Date.now();
+  rec.name = displayName(message.from);
+  rec.coins = Number(rec.coins || 0) + pay;
+  eco.users[id] = rec;
+  await storePut(env, `eco:${chatId}`, eco);
+  await tg.sendMessage(env, chatId, `+${pay} coins for the shift. Balance: ${rec.coins}.`, replyParams(message));
+}
+
+async function shopGet(env, chatId) {
+  const data = await storeGet(env, `shop:${chatId}`);
+  return Array.isArray(data) ? data : [];
+}
+
+async function shopCommand(message, env, chatId, args) {
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  if (parts[0] === "add") {
+    if (!(await requireAdmin(message, env))) {
+      await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+      return;
+    }
+    const price = Math.floor(Number(parts[parts.length - 1]));
+    const name = parts.slice(1, -1).join(" ");
+    if (!name || !Number.isFinite(price) || price <= 0) {
+      await tg.sendMessage(env, chatId, "Use: shop add <role> <price>, e.g. shop add vip 500", replyParams(message));
+      return;
+    }
+    const items = await shopGet(env, chatId);
+    const at = items.findIndex((item) => String(item.name).toLowerCase() === name.toLowerCase());
+    const item = { name, price };
+    if (at >= 0) items[at] = item;
+    else items.push(item);
+    await storePut(env, `shop:${chatId}`, items.slice(0, 50));
+    await tg.sendMessage(env, chatId, `Added ${escapeHtml(name)} to the shop for ${price} coins.`, { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+  const items = await shopGet(env, chatId);
+  if (!items.length) {
+    await tg.sendMessage(env, chatId, "The shop is empty. Admins: shop add <role> <price>.", replyParams(message));
+    return;
+  }
+  const body = items.map((item, i) => `${i + 1}. ${escapeHtml(item.name)}: ${item.price} coins`).join("\n");
+  await tg.sendMessage(env, chatId, `<b>Shop</b>\n${body}\n\nBuy with: buy <role>`, { parse_mode: "HTML", ...replyParams(message) });
+}
+
+async function buyCommand(message, env, chatId, args) {
+  const wanted = String(args || "").trim();
+  if (!wanted) {
+    await tg.sendMessage(env, chatId, "Which item? Send: buy <role>", replyParams(message));
+    return;
+  }
+  const items = await shopGet(env, chatId);
+  const item = items.find((row) => String(row.name).toLowerCase() === wanted.toLowerCase());
+  if (!item) {
+    await tg.sendMessage(env, chatId, `There is no ${escapeHtml(wanted)} in the shop. Send shop to see the list.`, { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+  const eco = await ecoGet(env, chatId);
+  const rec = eco.users[String(message.from.id)] || { coins: 0 };
+  if (Number(rec.coins || 0) < item.price) {
+    await tg.sendMessage(env, chatId, `You need ${item.price} coins and you have ${Number(rec.coins || 0)}.`, replyParams(message));
+    return;
+  }
+  const after = await ecoAdd(env, chatId, message.from, -item.price);
+  const bought = (await storeGet(env, `bought:${chatId}`)) || [];
+  bought.push({ item: item.name, price: item.price, by: message.from.id, name: displayName(message.from), at: Date.now() });
+  await storePut(env, `bought:${chatId}`, bought.slice(-200));
+  await tg.sendMessage(
+    env,
+    chatId,
+    `${displayName(message.from)} bought ${escapeHtml(item.name)} for ${item.price} coins. Balance: ${after.coins}.\nAdmins: hand out the role when you can.`,
+    { parse_mode: "HTML", ...replyParams(message) }
+  );
+}
+
 async function onCommand(message, env, text) {
   const chatId = message.chat.id;
   const parsed = parseCommand(text);
@@ -1394,6 +1532,26 @@ async function onCommand(message, env, text) {
 
   if (name === "serverinfo" || name === "groupinfo") {
     return serverInfoCommand(message, env, chatId);
+  }
+
+  if (name === "give") {
+    return giveCommand(message, env, chatId, args);
+  }
+
+  if (name === "resetbal") {
+    return resetBalCommand(message, env, chatId);
+  }
+
+  if (name === "work") {
+    return workCommand(message, env, chatId);
+  }
+
+  if (name === "shop") {
+    return shopCommand(message, env, chatId, args);
+  }
+
+  if (name === "buy") {
+    return buyCommand(message, env, chatId, args);
   }
 
   if (!adminCommands.has(name)) {
@@ -2419,7 +2577,7 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:", "rb:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -2472,6 +2630,30 @@ async function handleCallback(query, env) {
     await tg.answerCallbackQuery(env, query.id, "Correct! Point for you.");
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, `<b>Quiz</b>\n${escapeHtml(displayName(user))} answered first and earned a point.`, { parse_mode: "HTML" });
+    }
+    return;
+  }
+
+  if (data.startsWith("rb:")) {
+    const parts = data.split(":");
+    if (parts[1] !== "yes") {
+      await tg.answerCallbackQuery(env, query.id, "Cancelled.");
+      if (messageId) await tg.deleteMessage(env, chatId, messageId).catch(() => {});
+      return;
+    }
+    const target = parts[2] || "all";
+    const issuer = parts[3] || "";
+    const me = query.from || {};
+    const isIssuer = String(me.id) === String(issuer);
+    const member = query.message.chat.type === "private" ? null : await getMember(env, chatId, me.id, tg.getChatMember);
+    if (!isIssuer && query.message.chat.type !== "private" && !isAdminMember(member)) {
+      await tg.answerCallbackQuery(env, query.id, "Admins only.");
+      return;
+    }
+    await ecoReset(env, chatId, target === "all" ? null : target);
+    await tg.answerCallbackQuery(env, query.id, "Balances reset.");
+    if (messageId) {
+      await editMessageSafe(env, chatId, messageId, target === "all" ? "Coin balances reset for the whole group." : "Coin balance reset for that member.");
     }
     return;
   }
@@ -2718,4 +2900,4 @@ async function handleCallback(query, env) {
       reply_markup: { inline_keyboard: menuKeyboard("settings", next) },
     });
   }
-      }
+  }
