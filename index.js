@@ -42,6 +42,7 @@ import { quizQuestions, wyrPairs } from "./i18n-games.js";
 import { invalidateChatLang } from "./localize.js";
 import { TOOL_WORDS, runTool } from "./toolkit.js";
 import { handleI18nGen } from "./i18n-gen.js";
+import { ownerKeyOk, simEnabled } from "./owner.js";
 import { cacheBegin, cacheStats, cacheTable, cached } from "./cache.js";
 import { TOOL2_WORDS, runTool2 } from "./toolkit-media.js";
 import { TOOL3_WORDS, runTool3 } from "./toolkit-ai.js";
@@ -253,8 +254,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/tts-check") {
       // Owner-only probe: proves the Workers AI voice route and, when a chat id
       // is given, what the Bot API answered when the audio was posted.
-      const key = request.headers.get("x-tts-key") || url.searchParams.get("key");
-      if (!env.TTS_CHECK_KEY || key !== env.TTS_CHECK_KEY) return html("not found", 404);
+      if (!ownerKeyOk(env, request)) return html("not found", 404);
       const text = (url.searchParams.get("text") || "Astraea here. The voice route works.").slice(0, 300);
       const out = { ok: false, tts_bound: ttsAvailable(env) };
       if (url.searchParams.get("raw") === "1") {
@@ -350,8 +350,7 @@ export default {
       // Owner-only: what the AI chain looks like right now, which rung has
       // answered, and what the cache is doing. Counters are per isolate, so a
       // fresh isolate shows zeros; the durable record is the ai.answered log.
-      const key = request.headers.get("x-tts-key") || url.searchParams.get("key");
-      if (!env.TTS_CHECK_KEY || key !== env.TTS_CHECK_KEY) return html("not found", 404);
+      if (!ownerKeyOk(env, request)) return html("not found", 404);
       if (url.searchParams.get("pdf")) {
         const target = String(url.searchParams.get("pdf"));
         try {
@@ -415,10 +414,11 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/sim") {
-      // Owner-only: run one command through the real handlers and report what
-      // Telegram answered. Used to check the deployed bot without a second phone.
-      const key = request.headers.get("x-tts-key") || url.searchParams.get("key");
-      if (!env.TTS_CHECK_KEY || key !== env.TTS_CHECK_KEY) return html("not found", 404);
+      // Staging only: run one command through the real handlers and report what
+      // Telegram answered. Production leaves SIM_ENABLED unset, so this is a 404
+      // there and nobody can drive the bot through a URL.
+      if (!simEnabled(env)) return html("not found", 404);
+      if (!ownerKeyOk(env, request)) return html("not found", 404);
       let chatId = url.searchParams.get("chat") || "last";
       if (chatId === "last") {
         const known = await kvList(env, "chat:");

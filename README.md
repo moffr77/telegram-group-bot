@@ -189,7 +189,9 @@ npx wrangler kv namespace create STATE      # مرة واحدة، وحط الـ 
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put GROQ_API_KEY        # اختياري
 npx wrangler secret put GEMINI_API_KEY      # اختياري
-npx wrangler secret put TTS_CHECK_KEY       # اختياري، لتشغيل /tts-check
+npx wrangler secret put TTS_CHECK_KEY       # اختياري، لتشغيل /tts-check و /diag
+# مفتاح المالك يتبعت في هيدر x-tts-key بس، مش في الـ URL.
+# /sim للاستيجنج فقط: حط SIM_ENABLED = "1" في [vars] وقت التجربة، وشيله في الإنتاج.
 npx wrangler deploy
 ```
 

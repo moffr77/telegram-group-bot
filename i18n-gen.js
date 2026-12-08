@@ -4,10 +4,10 @@
 // translate endpoint throttles the build machine. Owner-only, and it is not in
 // the scanned source list because nothing here is shown to a person.
 
+import { ownerKeyOk } from "./owner.js";
 export async function handleI18nGen(request, env) {
   const url = new URL(request.url);
-  const key = request.headers.get("x-tts-key") || url.searchParams.get("key");
-  if (!env.TTS_CHECK_KEY || key !== env.TTS_CHECK_KEY) return new Response("not found", { status: 404 });
+  if (!ownerKeyOk(env, request)) return new Response("not found", { status: 404 });
   if (!env.GROQ_API_KEY) return Response.json({ error: "no groq key" }, { status: 500 });
   let body = {};
   try {
