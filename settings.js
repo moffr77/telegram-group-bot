@@ -36,6 +36,10 @@ export const DEFAULT_SETTINGS = {
   points: { weeklyReset: false, lastReset: "" },
   challenge: { title: "", deadline: "", startedAt: 0, reminded: false, participants: [] },
   game: { active: false },
+  slowmode: { seconds: 0 },
+  logs: { channelId: "" },
+  xp: { enabled: true, cooldownSeconds: 60, perMessage: 5 },
+  rep: { enabled: true },
   captcha: { enabled: true, timeoutSeconds: 120 },
   log: { enabled: true },
 };
