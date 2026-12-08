@@ -33,7 +33,7 @@ import {
   mention,
   noteMessageForFlood,
 } from "./moderation.js";
-import { ask, summarize, translate } from "./ai.js";
+import { ask, makeQuiz, summarize, translate } from "./ai.js";
 
 const HELP_TEXT = [
   "Member commands:",
@@ -68,6 +68,7 @@ const START_TEXT = [
   "- Anti-spam and anti-link: warn, then mute, then ban",
   "- Admin tools: /ban /mute /warn /kick /pin /del",
   "- Captcha on join, anti-flood, rules and reports",
+  "- Quizzes with points and a leaderboard",
   "- AI: /ask, /translate, /summary, and replies when I am mentioned",
   "",
   "Tap a button to see more.",
@@ -83,6 +84,7 @@ const MENU_KEYBOARD = [
     { text: "Rules", callback_data: "menu:rules" },
   ],
   [
+    { text: "Games", callback_data: "menu:games" },
     { text: "Stats", callback_data: "menu:stats" },
     { text: "Help", callback_data: "menu:help" },
   ],
@@ -128,6 +130,19 @@ function menuText(view, settings) {
     return rulesText ? `<b>Group rules</b>\n${escapeHtml(rulesText)}` : "No rules set yet. Admins: use setrules followed by the rules.";
   }
   if (view === "stats") return "Stats are posted in the group. Send stats in the group to see them.";
+  if (view === "games") {
+    return [
+      "<b>Games</b>",
+      "",
+      "quiz - post a question from the admin bank",
+      "quiz ai - an AI-generated general-knowledge question (marked as AI)",
+      "quiz add question | correct | wrong | wrong - add to the bank",
+      "quiz daily 09:00 - one quiz a day (UTC), quiz daily off",
+      "points or leaderboard - top 10 and your rank",
+      "",
+      "Religious questions are never generated: they come only from the admin bank, word for word.",
+    ].join("\n");
+  }
   return START_TEXT;
 }
 
@@ -226,6 +241,7 @@ export default {
       (async () => {
         await runCaptchaSweep(env).catch(() => {});
         await runSchedules(env).catch(() => {});
+        await runDailyQuizzes(env).catch(() => {});
       })()
     );
   },
@@ -482,7 +498,7 @@ const MODERATION_WORDS = new Set([
 ]);
 const NAKED_WORDS = new Set([
   "start", "help", "id", "settings", "welcome", "antilink", "antispam", "words", "stats",
-  "rules", "report", "ai",
+  "rules", "report", "ai", "points", "leaderboard",
 ]);
 const FREETEXT_WORDS = new Set([
   "ask", "translate", "setwelcome", "setrules", "allow", "unallow", "addword", "delword",
@@ -506,6 +522,7 @@ function parseCommand(text) {
   if (NAKED_WORDS.has(word)) {
     return args ? null : { name: word, target: null, args: "" };
   }
+  if (word === "quiz") return { name: word, target: null, args };
   if (FREETEXT_WORDS.has(word)) {
     return args ? { name: word, target: null, args } : null;
   }
@@ -617,6 +634,12 @@ async function onCommand(message, env, text) {
     return;
   }
 
+  if (name === "points" || name === "leaderboard") {
+    const current = await getSettings(env, chatId);
+    await tg.sendMessage(env, chatId, await leaderboardText(env, chatId, message.from && message.from.id, current), { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+
   if (name === "stats") {
     await tg.sendMessage(env, chatId, await statsText(env, chatId), { parse_mode: "HTML", ...replyParams(message) });
     return;
@@ -675,6 +698,7 @@ async function onCommand(message, env, text) {
     "model",
     "setrules",
     "schedule",
+    "quiz",
   ]);
   if (!adminCommands.has(name)) {
     await tg.sendMessage(env, chatId, "Unknown command. Type /help.", replyParams(message));
@@ -692,6 +716,10 @@ async function onCommand(message, env, text) {
   const settings = await getSettings(env, chatId);
 
   switch (name) {
+    case "quiz": {
+      await quizCommand(message, env, args, settings);
+      return;
+    }
     case "settings": {
       await tg.sendMessage(env, chatId, settingsText(settings), {
         parse_mode: "HTML",
@@ -1178,6 +1206,140 @@ async function runCaptchaSweep(env) {
   }
 }
 
+
+function quizKeyboard(options) {
+  return options.map((label, index) => [{ text: label.slice(0, 60), callback_data: `qz:${index}` }]);
+}
+
+async function postQuiz(env, chatId, question, preferred) {
+  const options = [question.correct, ...(question.wrongs || [])].filter(Boolean).slice(0, 4);
+  for (let i = options.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [options[i], options[j]] = [options[j], options[i]];
+  }
+  const correctIndex = options.indexOf(question.correct);
+  const header = question.ai ? "<b>Quiz (AI-generated question)</b>" : "<b>Quiz</b>";
+  const sent = await tg.sendMessage(env, chatId, `${header}\n${escapeHtml(question.q)}\n\nFirst correct answer earns a point.`, {
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: quizKeyboard(options) },
+  });
+  const messageId = sent && sent.message_id;
+  if (messageId && env.STATE) {
+    await env.STATE.put(`qa:${chatId}:${messageId}`, JSON.stringify({ correct: correctIndex, winner: null }), { expirationTtl: 3600 });
+  }
+  return messageId;
+}
+
+async function quizCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const lower = args.toLowerCase();
+  if (!lower || lower === "ai") {
+    const bank = (settings.quiz && settings.quiz.bank) || [];
+    if (!lower && bank.length) {
+      const pick = bank[Math.floor(Math.random() * bank.length)];
+      await postQuiz(env, chatId, { q: pick.q, correct: pick.correct, wrongs: pick.wrongs, ai: false }, settings.ai.provider);
+      return;
+    }
+    const out = await safeAI(env, chatId, () => makeQuiz(env, { preferred: settings.ai.provider }));
+    if (!out) return;
+    let parsed = null;
+    try {
+      const match = out.text.match(/\{[\s\S]*\}/);
+      parsed = match ? JSON.parse(match[0]) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || !parsed.q || !parsed.correct) {
+      await tg.sendMessage(env, chatId, "I could not build a question just now. Try again, or add one with: quiz add question | correct | wrong | wrong", replyParams(message));
+      return;
+    }
+    await postQuiz(env, chatId, { q: parsed.q, correct: parsed.correct, wrongs: parsed.wrongs || [], ai: true }, settings.ai.provider);
+    return;
+  }
+  if (lower.startsWith("add ")) {
+    const parts = args.slice(4).split("|").map((p) => p.trim()).filter(Boolean);
+    if (parts.length < 3) {
+      await tg.sendMessage(env, chatId, "Format: quiz add question | correct answer | wrong answer | wrong answer", replyParams(message));
+      return;
+    }
+    const bank = (settings.quiz && settings.quiz.bank) || [];
+    bank.push({ q: parts[0].slice(0, 300), correct: parts[1].slice(0, 100), wrongs: parts.slice(2, 5).map((p) => p.slice(0, 100)) });
+    await saveSettings(env, chatId, { quiz: { bank: bank.slice(-200) } });
+    await tg.sendMessage(env, chatId, `Added. The bank has ${Math.min(bank.length, 200)} questions.`, replyParams(message));
+    return;
+  }
+  if (lower.startsWith("daily")) {
+    const rest = args.slice(5).trim();
+    if (!rest || /^off$/i.test(rest)) {
+      await saveSettings(env, chatId, { quiz: { daily: "" } });
+      await tg.sendMessage(env, chatId, "Daily quiz off.", replyParams(message));
+      return;
+    }
+    const match = rest.match(/^(\d{1,2}):(\d{2})$/);
+    if (!match) {
+      await tg.sendMessage(env, chatId, "Format: quiz daily 09:00 (UTC), or quiz daily off", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { quiz: { daily: `${String(match[1]).padStart(2, "0")}:${match[2]}` } });
+    await tg.sendMessage(env, chatId, `Daily quiz set for ${match[1].padStart(2, "0")}:${match[2]} UTC.`, replyParams(message));
+    return;
+  }
+  await tg.sendMessage(env, chatId, "Quiz commands: quiz, quiz ai, quiz add question | correct | wrong | wrong, quiz daily 09:00, quiz daily off", replyParams(message));
+}
+
+async function addPoint(env, chatId, userId, name) {
+  if (!env.STATE) return;
+  const key = `p:${chatId}:${userId}`;
+  const current = Number((await env.STATE.get(key)) || 0);
+  await env.STATE.put(key, String(current + 1));
+  await env.STATE.put(`pn:${chatId}:${userId}`, String(name || "member"));
+}
+
+async function leaderboardText(env, chatId, askerId, settings) {
+  const rows = [];
+  try {
+    const keys = await kvList(env, `p:${chatId}:`);
+    for (const key of keys) {
+      const score = Number((await env.STATE.get(key)) || 0);
+      const name = (await env.STATE.get(`pn:${chatId}:${key.split(":").pop()}`)) || "member";
+      rows.push({ id: key.split(":").pop(), name, score });
+    }
+  } catch {
+    rows.push();
+  }
+  rows.sort((a, b) => b.score - a.score);
+  const lines = rows.slice(0, 10).map((r, i) => `${i + 1}. ${escapeHtml(r.name)} - ${r.score}`);
+  const own = rows.findIndex((r) => String(r.id) === String(askerId));
+  return [
+    "<b>Leaderboard</b>",
+    ...(lines.length ? lines : ["No points yet. Answer a quiz to start."]),
+    "",
+    own >= 0 ? `Your rank: ${own + 1} with ${rows[own].score} points` : "You are not on the board yet.",
+  ].join("\n");
+}
+
+async function runDailyQuizzes(env) {
+  const keys = await kvList(env, "g:");
+  const now = new Date();
+  const hhmm = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
+  const today = now.toISOString().slice(0, 10);
+  for (const key of keys) {
+    const chatId = key.slice(2);
+    const settings = await getSettings(env, chatId);
+    if (!settings.quiz || !settings.quiz.daily || settings.quiz.daily !== hhmm) continue;
+    if (settings.quiz.lastRun === today) continue;
+    const bank = settings.quiz.bank || [];
+    if (!bank.length) continue;
+    const pick = bank[Math.floor(Math.random() * bank.length)];
+    try {
+      await postQuiz(env, chatId, { q: pick.q, correct: pick.correct, wrongs: pick.wrongs, ai: false }, settings.ai.provider);
+      await saveSettings(env, chatId, { quiz: { lastRun: today } });
+    } catch {
+      /* group may be gone */
+    }
+  }
+}
+
 async function handleCallback(query, env) {
   const data = (query && query.data) || "";
   const chatId = query && query.message ? query.message.chat.id : null;
@@ -1186,6 +1348,38 @@ async function handleCallback(query, env) {
 
   if (!chatId || !(data.startsWith("set:") || data.startsWith("menu:"))) {
     await tg.answerCallbackQuery(env, query.id);
+    return;
+  }
+
+  if (data.startsWith("qz:")) {
+    const index = Number(data.slice(3));
+    const key = `qa:${chatId}:${messageId}`;
+    let entry = null;
+    try {
+      entry = env.STATE ? JSON.parse((await env.STATE.get(key)) || "null") : null;
+    } catch {
+      entry = null;
+    }
+    if (!entry) {
+      await tg.answerCallbackQuery(env, query.id, "This quiz has closed.");
+      return;
+    }
+    if (entry.winner) {
+      await tg.answerCallbackQuery(env, query.id, "Someone already answered first.");
+      return;
+    }
+    if (index !== entry.correct) {
+      await tg.answerCallbackQuery(env, query.id, "Not quite, try again.");
+      return;
+    }
+    const user = query.from || {};
+    entry.winner = user.id;
+    if (env.STATE) await env.STATE.put(key, JSON.stringify(entry), { expirationTtl: 3600 });
+    await addPoint(env, chatId, user.id, displayName(user));
+    await tg.answerCallbackQuery(env, query.id, "Correct! Point for you.");
+    if (messageId) {
+      await tg.editMessageText(env, chatId, messageId, `<b>Quiz</b>\n${escapeHtml(displayName(user))} answered first and earned a point.`, { parse_mode: "HTML" }).catch(() => {});
+    }
     return;
   }
 
@@ -1262,4 +1456,4 @@ async function handleCallback(query, env) {
       })
       .catch(() => {});
   }
-               }
+      }
