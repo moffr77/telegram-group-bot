@@ -82,23 +82,23 @@ export function escalationFor(strikes, escalation) {
   if (strikes >= banAfter) {
     return {
       action: "ban",
-      text: `تم حظر العضو بعد ${strikes} مخالفة.`,
+      text: `Member banned after ${strikes} strikes.`,
     };
   }
   if (strikes >= muteAfter) {
     return {
       action: "mute",
-      text: `تم كتم العضو ${escalation.muteMinutes || 60} دقيقة بعد ${strikes} مخالفة.`,
+      text: `Member muted for ${escalation.muteMinutes || 60} minutes after ${strikes} strikes.`,
     };
   }
   return {
     action: "warn",
-    text: `تحذير ${strikes} من ${muteAfter - 1}: المخالفة الجاية هتكون كتم.`,
+    text: `Warning ${strikes} of ${muteAfter - 1}: the next violation will be a mute.`,
   };
 }
 
 export function displayName(user) {
-  if (!user) return "عضو";
+  if (!user) return "member";
   const name = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
   return name || (user.username ? `@${user.username}` : String(user.id));
 }
