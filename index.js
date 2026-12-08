@@ -1518,13 +1518,28 @@ async function runWeeklyReset(env) {
   }
 }
 
+async function editMessageSafe(env, chatId, messageId, text, extra) {
+  try {
+    await tg.editMessageText(env, chatId, messageId, text, extra);
+    return true;
+  } catch (err) {
+    const message = String((err && err.message) || "");
+    // Telegram throws when the new text equals the current one; the view is
+    // already correct, so treat it as success instead of a dead button.
+    if (/message is not modified/i.test(message)) return true;
+    console.error("editMessageText failed", message.slice(0, 200));
+    return false;
+  }
+}
+
 async function handleCallback(query, env) {
   const data = (query && query.data) || "";
   const chatId = query && query.message ? query.message.chat.id : null;
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  if (!chatId || !(data.startsWith("set:") || data.startsWith("menu:"))) {
+  const known = ["set:", "menu:", "cap:", "qz:", "ch:"].some((prefix) => data.startsWith(prefix));
+  if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
   }
@@ -1575,7 +1590,7 @@ async function handleCallback(query, env) {
     await addPoint(env, chatId, user.id, displayName(user));
     await tg.answerCallbackQuery(env, query.id, "Correct! Point for you.");
     if (messageId) {
-      await tg.editMessageText(env, chatId, messageId, `<b>Quiz</b>\n${escapeHtml(displayName(user))} answered first and earned a point.`, { parse_mode: "HTML" }).catch(() => {});
+      await editMessageSafe(env, chatId, messageId, `<b>Quiz</b>\n${escapeHtml(displayName(user))} answered first and earned a point.`, { parse_mode: "HTML" });
     }
     return;
   }
@@ -1591,7 +1606,7 @@ async function handleCallback(query, env) {
     } catch {
       /* nothing to do */
     }
-    await env.STATE.delete(`cap:${chatId}:${userId}`).catch(() => {});
+    if (env.STATE) await env.STATE.delete(`cap:${chatId}:${userId}`).catch(() => {});
     await tg.answerCallbackQuery(env, query.id, "Thanks, you are in.");
     if (messageId) await tg.deleteMessage(env, chatId, messageId).catch(() => {});
     return;
@@ -1603,15 +1618,19 @@ async function handleCallback(query, env) {
     return;
   }
 
-  const member = await getMember(env, chatId, userId, tg.getChatMember);
-  const admin = isAdminMember(member);
+  const isGroupChat = query.message.chat.type === "group" || query.message.chat.type === "supergroup";
+  const member = isGroupChat ? await getMember(env, chatId, userId, tg.getChatMember) : null;
+  // In a private chat the only person who can press these buttons is the one
+  // talking to the bot, so treat them as the owner instead of looking for an
+  // administrator status that does not exist there.
+  const admin = !isGroupChat || isAdminMember(member);
 
   if (data === "menu:help") {
     await tg.answerCallbackQuery(env, query.id);
     if (messageId) {
-      await tg.editMessageText(env, chatId, messageId, HELP_TEXT, {
+      await editMessageSafe(env, chatId, messageId, HELP_TEXT, {
         reply_markup: { inline_keyboard: [[{ text: "Back", callback_data: "menu:home" }]] },
-      }).catch(() => {});
+      });
     }
     return;
   }
@@ -1625,10 +1644,10 @@ async function handleCallback(query, env) {
     const settings = await getSettings(env, chatId);
     await tg.answerCallbackQuery(env, query.id);
     if (messageId) {
-      await tg.editMessageText(env, chatId, messageId, menuText(view, settings), {
+      await editMessageSafe(env, chatId, messageId, menuText(view, settings), {
         parse_mode: "HTML",
         reply_markup: { inline_keyboard: menuKeyboard(view, settings) },
-      }).catch(() => {});
+      });
     }
     return;
   }
@@ -1646,11 +1665,9 @@ async function handleCallback(query, env) {
 
   await tg.answerCallbackQuery(env, query.id, next[section].enabled ? "On" : "Off");
   if (messageId) {
-    await tg
-      .editMessageText(env, chatId, messageId, menuText("settings", next), {
-        parse_mode: "HTML",
-        reply_markup: { inline_keyboard: menuKeyboard("settings", next) },
-      })
-      .catch(() => {});
+    await editMessageSafe(env, chatId, messageId, menuText("settings", next), {
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: menuKeyboard("settings", next) },
+    });
   }
-    }
+}
