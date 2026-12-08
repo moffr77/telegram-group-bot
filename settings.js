@@ -28,10 +28,24 @@ export const DEFAULT_SETTINGS = {
     floodSeconds: 10,
     blockForwards: true,
     bannedWords: [],
+    // Ask the model about messages the keyword and link rules let through.
+    ai: true,
   },
-  escalation: { muteAfter: 3, banAfter: 5, muteMinutes: 60 },
+  anticaps: { enabled: false, minLength: 12, percent: 70 },
+  antiforward: { enabled: true },
+  serviceDelete: { enabled: false },
+  tts: { enabled: false, auto: false, voice: "" },
+  voiceAnnounce: { time: "", text: "", lastRun: "" },
+  raid: { enabled: true, threshold: 20, locked: false },
+  feed: { enabled: true, channels: [] },
+  digest: { enabled: false, time: "", count: 50, lastRun: "" },
+  voice: { enabled: false, reply: false },
+  filters: { items: [] },
+  notes: { items: [] },
+  roles: { items: [] },
+  escalation: { muteAfter: 3, banAfter: 5, muteMinutes: 60, expireDays: 0 },
   ai: { enabled: true, replyOnMention: true },
-  rules: { text: "" },
+  rules: { text: "", gate: false },
   quiz: { enabled: true, daily: "", bank: [] },
   points: { weeklyReset: false, lastReset: "" },
   challenge: { title: "", deadline: "", startedAt: 0, reminded: false, participants: [] },
@@ -40,7 +54,7 @@ export const DEFAULT_SETTINGS = {
   logs: { channelId: "" },
   xp: { enabled: true, cooldownSeconds: 60, perMessage: 5 },
   rep: { enabled: true },
-  captcha: { enabled: true, timeoutSeconds: 120 },
+  captcha: { enabled: false, timeoutSeconds: 120, offByDefault: false },
   log: { enabled: true },
 };
 
@@ -83,6 +97,13 @@ export async function getSettings(env, chatId) {
   for (const [section, defaults] of Object.entries(DEFAULT_SETTINGS)) {
     merged[section] = mergeSection(defaults, stored[section]);
   }
+  // The captcha ships off: new members were being removed before they said
+  // hello. Turn it off once in every chat that still had it on, and remember.
+  if (merged.captcha && merged.captcha.enabled && !merged.captcha.offByDefault) {
+    merged.captcha.enabled = false;
+    merged.captcha.offByDefault = true;
+    await kvPut(env, `g:${chatId}`, { ...stored, captcha: merged.captcha }, SETTINGS_TTL);
+  }
   return merged;
 }
 
@@ -100,19 +121,43 @@ export async function saveSettings(env, chatId, patch) {
   return next;
 }
 
-export async function getStrikes(env, chatId, userId) {
+// A warning record keeps one entry per warning so an admin can see what each
+// one was for and when. Old records only held a count; they are read as that
+// many entries so nothing is lost.
+async function strikeRecord(env, chatId, userId) {
   const record = await kvGet(env, `w:${chatId}:${userId}`);
-  return record && typeof record.count === "number" ? record.count : 0;
+  return record && typeof record === "object" ? record : { count: 0, items: [] };
 }
 
-export async function addStrike(env, chatId, userId) {
-  const count = (await getStrikes(env, chatId, userId)) + 1;
-  await kvPut(env, `w:${chatId}:${userId}`, { count, at: Date.now() }, SETTINGS_TTL);
-  return count;
+function freshStrikes(record, expireDays) {
+  let items = Array.isArray(record.items) ? record.items.slice() : [];
+  if (!items.length && Number(record.count) > 0) {
+    items = Array.from({ length: Number(record.count) }, () => ({ at: Number(record.at) || 0, reason: "" }));
+  }
+  if (expireDays > 0) {
+    const cutoff = Date.now() - expireDays * DAY * 1000;
+    items = items.filter((item) => Number(item.at || 0) >= cutoff);
+  }
+  return items;
+}
+
+export async function getStrikes(env, chatId, userId, expireDays = 0) {
+  return freshStrikes(await strikeRecord(env, chatId, userId), expireDays).length;
+}
+
+export async function getStrikeList(env, chatId, userId, expireDays = 0) {
+  return freshStrikes(await strikeRecord(env, chatId, userId), expireDays);
+}
+
+export async function addStrike(env, chatId, userId, reason = "", expireDays = 0) {
+  const items = freshStrikes(await strikeRecord(env, chatId, userId), expireDays);
+  items.push({ at: Date.now(), reason: String(reason || "").slice(0, 120) });
+  await kvPut(env, `w:${chatId}:${userId}`, { count: items.length, at: Date.now(), items }, SETTINGS_TTL);
+  return items.length;
 }
 
 export async function clearStrikes(env, chatId, userId) {
-  await kvPut(env, `w:${chatId}:${userId}`, { count: 0, at: Date.now() }, SETTINGS_TTL);
+  await kvPut(env, `w:${chatId}:${userId}`, { count: 0, at: Date.now(), items: [] }, SETTINGS_TTL);
   return 0;
 }
 
@@ -137,29 +182,32 @@ function mergeLogs(a, b) {
 }
 
 export async function appendLog(env, chatId, entry) {
-  const current = logMemory.get(chatId) || [];
+  const id = String(chatId);
+  const current = logMemory.get(id) || [];
   current.push(entry);
-  logMemory.set(chatId, current.slice(-LOG_LIMIT));
+  logMemory.set(id, current.slice(-LOG_LIMIT));
 
-  const counter = (logCounter.get(chatId) || 0) + 1;
-  logCounter.set(chatId, counter);
+  const counter = (logCounter.get(id) || 0) + 1;
+  logCounter.set(id, counter);
   // Batch KV writes: one flush every ten messages keeps us inside the free tier.
   if (counter % 10 === 0) {
-    const stored = (await kvGet(env, logKey(chatId))) || [];
-    await kvPut(env, logKey(chatId), mergeLogs(stored, logMemory.get(chatId) || []), LOG_TTL);
+    const stored = (await kvGet(env, logKey(id))) || [];
+    await kvPut(env, logKey(id), mergeLogs(stored, logMemory.get(id) || []), LOG_TTL);
   }
 }
 
 export async function readLog(env, chatId, limit = 100) {
-  const stored = (await kvGet(env, logKey(chatId))) || [];
-  const merged = mergeLogs(stored, logMemory.get(chatId) || []);
+  const id = String(chatId);
+  const stored = (await kvGet(env, logKey(id))) || [];
+  const merged = mergeLogs(stored, logMemory.get(id) || []);
   return merged.slice(-limit);
 }
 
 export async function clearLog(env, chatId) {
-  logMemory.set(chatId, []);
-  logCounter.set(chatId, 0);
-  await kvPut(env, logKey(chatId), [], LOG_TTL);
+  const id = String(chatId);
+  logMemory.set(id, []);
+  logCounter.set(id, 0);
+  await kvPut(env, logKey(id), [], LOG_TTL);
 }
 
 // --- webhook deduplication ---------------------------------------------------

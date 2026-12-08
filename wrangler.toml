@@ -21,12 +21,10 @@ SHOW_DIAGNOSTICS = "0"
 # binding = "STATE"
 # id = "<KV_NAMESPACE_ID>"
 
-# --- Optional: Cloudflare Workers AI as a fourth, keyless route ---------------
-# Open models (Llama 3.3 70B and others) billed to this Cloudflare account's
-# free daily allocation. Uncomment to enable; the bot picks it up automatically.
-#
-# [ai]
-# binding = "AI"
+# --- Cloudflare Workers AI: text to speech (and a keyless chat route) --------
+# The `say`, `tts`, and `voice every` features need this binding. Free tier.
+[ai]
+binding = "AI"
 
 # Secrets are never written here. Set them with:
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN

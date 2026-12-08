@@ -10,13 +10,15 @@
 // two are the model chain; keyless routes take over if they are missing).
 
 import * as tg from "./telegram.js";
-import { AllProvidersFailed, describeAttempts, runChat } from "./providers.js";
+import { AllProvidersFailed, describeAttempts, runChat, transcribeAudio, synthesize, ttsAvailable } from "./providers.js";
 import {
+  DEFAULT_SETTINGS,
   addStrike,
   appendLog,
   clearStrikes,
   getMember,
   getSettings,
+  getStrikeList,
   getStrikes,
   isAdminMember,
   markOnce,
@@ -34,58 +36,25 @@ import {
   noteMessageForFlood,
 } from "./moderation.js";
 import { ask, makeQuiz, summarize, translate } from "./ai.js";
+import { fetchFeed, pickNewVideos, resolveChannel } from "./feeds.js";
+import { classifyMessage, allowCheck, verdictReason } from "./safety.js";
 
 const HELP_TEXT = [
-  "Member commands:",
-  "/ask your question - ask the AI",
-  "/summary - summary of the last 100 messages (admins)",
-  "/id - this group's id and yours",
-  "/help - this message",
-  "",
-  "Admin commands:",
-  "/ban /kick /mute /unmute /warn /warns /resetwarns",
-  "/pin /del - reply to the message",
-  "/settings - group settings",
-  "/welcome on|off - welcome message",
-  "/setwelcome text - edit the welcome message",
-  "/antilink on|off - block links",
-  "/allow example.com - allow a domain",
-  "/antispam on|off - block spam",
-  "/setflood 6 10 - messages per seconds",
-  "/addword word - add a banned word",
-  "/words - banned words",
-  "/setlimits mute=3 ban=5 minutes=60",
-  "/clear 50 - delete recent messages (asks first)",
-  "/lock /unlock - freeze or unfreeze the group",
-  "/slowmode 10 - one message per member every N seconds",
-  "/logs set -1001234567890 | /logs off",
-  "/poll Question | option | option",
-  "",
-  "",
-  "Economy: /daily /work /balance /pay 20 (as a reply) /top /shop /buy role",
-  "Economy (admins): /give 50 (as a reply) /resetbal (reply or whole group, asks first) /shop add vip 500",
-  "Games: /ttt (reply to a member) /rps /trivia",
-  "Fun: /truth /dare /meme /joke /ship name | name",
-  "Tools: /weather Cairo /crypto btc /shorten link /userinfo /serverinfo",
-  "",
-  "Member commands: /rank /rep /suggest /ticket /remind 1h text /points /quiz",
+  "<b>Astraea</b>",
+  "Members: help · rules · report · rank · balance · daily · work · summary 20 · transcribe (reply to a voice note) · note <name> · afk · notify on",
+  "Moderation: ban · unban · kick · mute 1h reason · unmute · mutes · bans · warn <id> reason · warns · resetwarns · warn expiry 7 · purge user 10 (reply) · promote <id> [title] · demote <id> · reply <msg id> text",
+  "Group: settings · welcome · setwelcome · antilink · antispam · anticaps · antiforward · servicemsgs · captcha · slowmode · lock · unlock · setrules · rulesgate",
+  "AI and feeds: ask · translate · summary · ai on/off · aimod on/off · digest on/off · feed add @handle · feed broadcast on/off",
+  "Voice: tts on/off · tts auto on/off · tts voice cora · say <text> · voice reply on/off · voice every 09:00 <text>",
+  "Extras: filter add trigger | reply · role add 5 Regular · note save name | text · raid threshold 20 · dashboard · settings export",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
 
 const START_TEXT = [
-  "<b>Group Manager</b>",
-  "",
-  "I keep this group tidy and answer questions with open-source AI.",
-  "",
-  "- Welcome messages for new members",
-  "- Anti-spam and anti-link: warn, then mute, then ban",
-  "- Admin tools: /ban /mute /warn /kick /pin /del",
-  "- Captcha on join, anti-flood, rules and reports",
-  "- Quizzes with points and a leaderboard",
-  "- AI: /ask, /translate, /summary, and replies when I am mentioned",
-  "",
-  "Tap a button to see more.",
+  "<b>Astraea</b>",
+  "I keep the group tidy and answer when you need me.",
+  "Pick a button, or just say my name.",
 ].join("\n");
 
 const MENU_KEYBOARD = [
@@ -95,14 +64,12 @@ const MENU_KEYBOARD = [
   ],
   [
     { text: "AI", callback_data: "menu:ai" },
-    { text: "Rules", callback_data: "menu:rules" },
+    { text: "Games", callback_data: "menu:games" },
   ],
   [
-    { text: "Games", callback_data: "menu:games" },
-    { text: "Stats", callback_data: "menu:stats" },
     { text: "Help", callback_data: "menu:help" },
+    { text: "Close", callback_data: "menu:close" },
   ],
-  [{ text: "Close", callback_data: "menu:close" }],
 ];
 
 function menuText(view, settings) {
@@ -231,6 +198,89 @@ export default {
       });
     }
 
+    if (request.method === "GET" && url.pathname === "/tts-check") {
+      // Owner-only probe: proves the Workers AI voice route and, when a chat id
+      // is given, what the Bot API answered when the audio was posted.
+      const key = request.headers.get("x-tts-key") || url.searchParams.get("key");
+      if (!env.TTS_CHECK_KEY || key !== env.TTS_CHECK_KEY) return html("not found", 404);
+      const text = (url.searchParams.get("text") || "Astraea here. The voice route works.").slice(0, 300);
+      const out = { ok: false, tts_bound: ttsAvailable(env) };
+      if (url.searchParams.get("raw") === "1") {
+        // Diagnostic: what each voice model actually answers.
+        const only = url.searchParams.get("model");
+        const models = only ? [only] : ["@cf/myshell-ai/melotts", "@cf/deepgram/aura-1"];
+        const results = [];
+        for (const model of models) {
+          try {
+            const answer = await env.AI.run(model, { prompt: text, text, lang: "en" });
+            const audio = answer && (answer.audio || (answer.result && answer.result.audio));
+            results.push({
+              model,
+              ok: true,
+              type: typeof answer,
+              keys: answer && typeof answer === "object" ? Object.keys(answer) : null,
+              audio_type: typeof audio,
+              audio_length: typeof audio === "string" ? audio.length : null,
+              sample: typeof audio === "string" ? audio.slice(0, 32) : JSON.stringify(answer).slice(0, 200),
+            });
+          } catch (err) {
+            results.push({ model, ok: false, error: String((err && err.message) || err).slice(0, 300) });
+          }
+        }
+        return new Response(JSON.stringify({ results }, null, 2), { headers: { "content-type": "application/json" } });
+      }
+      try {
+        const speaker = url.searchParams.get("speaker") || undefined;
+        const audio = await synthesize(env, { text, speaker, format: url.searchParams.get("format") === "voice" ? "voice" : "audio" });
+        if (url.searchParams.get("download") === "1") {
+          return new Response(audio.bytes, { headers: { "content-type": audio.mimeType, "x-tts-model": audio.model } });
+        }
+        out.ok = true;
+        out.model = audio.model;
+        out.bytes = audio.bytes.length;
+        out.mime = audio.mimeType;
+        let chatId = url.searchParams.get("chat_id");
+        if (chatId === "last") {
+          const known = await kvList(env, "chat:");
+          chatId = known.length ? known[known.length - 1].slice("chat:".length) : null;
+          out.chat_source = "last known chat";
+        }
+        if (chatId) {
+          try {
+            const sent = await tg.sendVoice(env, chatId, audio.bytes, { filename: "astraea.mp3", mimeType: "audio/mpeg", caption: text });
+            out.sent = {
+              method: "sendVoice",
+              ok: true,
+              message_id: sent && sent.message_id,
+              duration: sent && sent.voice && sent.voice.duration,
+              file_id: sent && sent.voice && sent.voice.file_id,
+            };
+          } catch (err) {
+            const voiceError = String((err && err.body) || (err && err.message) || "").slice(0, 200);
+            try {
+              const sent = await tg.sendAudio(env, chatId, audio.bytes, {
+                filename: "astraea.mp3",
+                mimeType: "audio/mpeg",
+                title: "Astraea",
+                caption: text,
+              });
+              out.sent = { method: "sendAudio", ok: true, message_id: sent && sent.message_id, duration: sent && sent.audio && sent.audio.duration, voice_error: voiceError };
+            } catch (err2) {
+              out.sent = {
+                method: "none",
+                ok: false,
+                voice_error: voiceError,
+                audio_error: String((err2 && err2.body) || (err2 && err2.message) || "").slice(0, 200),
+              };
+            }
+          }
+        }
+      } catch (err) {
+        out.error = String((err && err.message) || err).slice(0, 200);
+      }
+      return new Response(JSON.stringify(out, null, 2), { headers: { "content-type": "application/json" } });
+    }
+
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
       if (env.TELEGRAM_WEBHOOK_SECRET) {
         const got = request.headers.get("x-telegram-bot-api-secret-token");
@@ -262,6 +312,11 @@ export default {
         await runChallenges(env).catch(() => {});
         await runWeeklyReset(env).catch(() => {});
         await runReminders(env).catch(() => {});
+        await runGlobalFeed(env).catch(() => {});
+        await runGroupFeeds(env).catch(() => {});
+        await runDigests(env).catch(() => {});
+        await runMuteSweep(env).catch(() => {});
+        await runVoiceAnnouncements(env).catch(() => {});
       })()
     );
   },
@@ -272,8 +327,28 @@ async function handleUpdate(update, env) {
   const firstSeen = await markOnce(env, `u:${update.update_id}`);
   if (!firstSeen) return;
 
-  if (update.callback_query) return handleCallback(update.callback_query, env);
-  if (update.message) return handleMessage(update.message, env);
+  if (update.my_chat_member) return handleMyChatMember(update.my_chat_member, env);
+  if (update.callback_query) {
+    if (update.callback_query.message && update.callback_query.message.chat) {
+      await rememberChat(env, update.callback_query.message.chat).catch(() => {});
+    }
+    return handleCallback(update.callback_query, env);
+  }
+  if (update.message) {
+    await rememberChat(env, update.message.chat).catch(() => {});
+    return handleMessage(update.message, env);
+  }
+}
+
+async function handleMyChatMember(update, env) {
+  const chat = update.chat;
+  const status = update.new_chat_member && update.new_chat_member.status;
+  if (!chat || !chat.id) return;
+  if (status === "kicked" || status === "left") {
+    await forgetChat(env, chat.id).catch(() => {});
+    return;
+  }
+  await rememberChat(env, chat).catch(() => {});
 }
 
 const rightsNotified = new Map();
@@ -298,6 +373,11 @@ async function handleMessage(message, env) {
   const isGroup = chat.type === "group" || chat.type === "supergroup";
   const from = message.from || {};
 
+  // An AFK member who speaks is back: clear the note before anything else.
+  if (isGroup && from.id && !from.is_bot) {
+    await clearAfkIfBack(env, chatId, from.id).catch(() => {});
+  }
+
   if (Array.isArray(message.new_chat_members) && message.new_chat_members.length) {
     for (const member of message.new_chat_members) {
       if (member.is_bot) continue;
@@ -306,12 +386,23 @@ async function handleMessage(message, env) {
     return onJoin(message, env);
   }
 
-  if (Array.isArray(message.left_chat_member) && message.left_chat_member) {
+  if (message.left_chat_member) {
     await logEvent(env, chatId, `Leave: ${escapeHtml(displayName(message.left_chat_member))}`).catch(() => {});
+    await dropServiceMessage(message, env).catch(() => {});
+    return;
+  }
+
+  if (message.pinned_message) {
+    await dropServiceMessage(message, env).catch(() => {});
     return;
   }
 
   const text = typeof message.text === "string" ? message.text : typeof message.caption === "string" ? message.caption : "";
+
+  // A voice note aimed at Astraea gets heard, then answered in kind.
+  if ((message.voice || message.audio || message.video_note) && from.id && !from.is_bot) {
+    if (await handleVoiceNote(message, env, isGroup)) return;
+  }
 
   if (text.startsWith("/") || parseCommand(text)) {
     return onCommand(message, env, text);
@@ -358,10 +449,16 @@ async function handleMessage(message, env) {
   if (isGroup && text) {
     await appendLog(env, chatId, {
       ts: (message.date || Math.floor(Date.now() / 1000)) * 1000,
+      id: message.message_id,
       userId: from.id,
       name: displayName(from),
       text: text.slice(0, 600),
     });
+    await maybeAfkNotice(message, env, text).catch(() => {});
+  }
+
+  if (isGroup && text) {
+    await maybeFilterReply(message, env, text).catch(() => false);
   }
 
   if (isGroup) {
@@ -374,6 +471,10 @@ async function handleMessage(message, env) {
 async function onJoin(message, env) {
   const chat = message.chat;
   const settings = await getSettings(env, chat.id);
+  // Anti-raid runs before anything else: a mass join must lock the group
+  // even when the welcome message is switched off.
+  const raid = await noteJoinForRaid(env, chat, settings).catch(() => null);
+  if (raid && raid.locked) return;
   if (!settings.welcome.enabled) return;
 
   let count = "";
@@ -399,21 +500,38 @@ async function onJoin(message, env) {
         /* captcha needs restrict rights; skip quietly when missing */
       }
     }
-    const rendered = String(settings.welcome.text)
-      .replaceAll("{name}", displayName(member))
-      .replaceAll("{chat}", chat.title || "this group")
-      .replaceAll("{id}", String(member.id))
-      .replaceAll("{count}", count);
+    const who = `<a href="tg://user?id=${member.id}">${escapeHtml(displayName(member))}</a>`;
+    const captchaOn = Boolean(settings.captcha && settings.captcha.enabled);
+    const gate = Boolean(settings.rules && settings.rules.gate && settings.rules.text);
+    const bits = [];
+    if (member.username) bits.push(`@${escapeHtml(member.username)}`);
+    bits.push(`id <code>${member.id}</code>`);
+    if (count) bits.push(`member ${count}`);
+    const lines = [`<b>Welcome, ${who}</b>`, bits.join(" · ")];
+    if (gate) lines.push(`<b>Rules:</b> ${escapeHtml(settings.rules.text).slice(0, 300)}`);
+    if (captchaOn) lines.push("Tap to join within 2 minutes.");
+    const text = lines.join("\n");
+    const replyMarkup = captchaOn
+      ? { inline_keyboard: [[{ text: gate ? "I have read the rules" : "Tap to join", callback_data: `cap:${member.id}` }]] }
+      : null;
 
-    await tg
-      .sendMessage(env, chat.id, settings.captcha && settings.captcha.enabled ? `${rendered}\n\nTap the button within 2 minutes or you will be removed.` : rendered, {
-        parse_mode: "HTML",
-        reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },
-        ...(settings.captcha && settings.captcha.enabled
-          ? { reply_markup: { inline_keyboard: [[{ text: "I am human", callback_data: `cap:${member.id}` }]] } }
-          : {}),
-      })
-      .catch((err) => console.error("welcome failed", err && err.message));
+    // His newest profile photo goes with the welcome. No photo, no problem.
+    const photo = await tg.newestProfilePhoto(env, member.id);
+    let sent = null;
+    if (photo) {
+      sent = await tg
+        .sendPhoto(env, chat.id, photo, { caption: text, replyTo: message.message_id, replyMarkup })
+        .catch(() => null);
+    }
+    if (!sent) {
+      await tg
+        .sendMessage(env, chat.id, text, {
+          parse_mode: "HTML",
+          reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        })
+        .catch((err) => console.error("welcome failed", err && err.message));
+    }
   }
 }
 
@@ -434,6 +552,20 @@ async function moderate(message, env) {
   const text = typeof message.text === "string" ? message.text : typeof message.caption === "string" ? message.caption : "";
   let reason = null;
 
+  if (settings.antiforward && settings.antiforward.enabled !== false && (message.forward_origin || message.forward_from_chat)) {
+    await tg.deleteMessage(env, chatId, message.message_id).catch(() => {});
+    const guard = `fwd:${chatId}:${from.id}`;
+    if (!(await storeGet(env, guard))) {
+      await storePut(env, guard, { at: Date.now() }, 600);
+      await tg
+        .sendMessage(env, chatId, `${mention(from)} no forwarding from channels here. Copy the part you liked instead.`, {
+          parse_mode: "HTML",
+        })
+        .catch(() => {});
+    }
+    return true;
+  }
+
   if (settings.antilink.enabled) {
     const links = extractLinks(message);
     const blocked = links.filter((link) => !isAllowedHost(link, settings.antilink.allowDomains));
@@ -443,7 +575,7 @@ async function moderate(message, env) {
   if (!reason && settings.antispam.enabled) {
     const banned = findBannedWord(text, settings.antispam.bannedWords);
     if (banned) reason = `Banned word: ${escapeHtml(banned)}`;
-    if (!reason && settings.antispam.blockForwards && message.forward_origin) {
+    if (!reason && settings.antispam.blockForwards && message.forward_origin && !(settings.antiforward && settings.antiforward.enabled === false)) {
       reason = "Forwarding from channels is not allowed";
     }
     if (!reason) {
@@ -452,6 +584,21 @@ async function moderate(message, env) {
         reason = `Too many messages too fast (${hits} in ${settings.antispam.floodSeconds}s)`;
       }
     }
+  }
+
+  if (!reason && settings.anticaps && settings.anticaps.enabled && isMostlyCaps(text, settings.anticaps)) {
+    await tg.deleteMessage(env, chatId, message.message_id).catch(() => {});
+    await tg
+      .sendMessage(env, chatId, `${mention(from)} Please do not write in capitals, I can hear you from here.`, { parse_mode: "HTML" })
+      .catch(() => {});
+    return true;
+  }
+
+  // Fast rules found nothing. When anti-spam is on, ask the model for a
+  // second opinion on messages long enough to carry an ad or an insult.
+  if (!reason && settings.antispam.enabled && settings.antispam.ai !== false && text.trim().length >= 12) {
+    const verdict = await aiVerdict(env, chatId, text);
+    if (verdict && verdict !== "clean") reason = verdictReason(verdict);
   }
 
   if (!reason) return false;
@@ -465,7 +612,7 @@ async function applyStrike(message, env, settings, reason) {
 
   await tg.deleteMessage(env, chatId, message.message_id).catch(() => warnRights(env, chatId));
 
-  const strikes = await addStrike(env, chatId, user.id);
+  const strikes = await addStrike(env, chatId, user.id, reason, Number(settings.escalation.expireDays) || 0);
   const decision = escalationFor(strikes, settings.escalation);
 
   if (decision.action === "mute") {
@@ -474,6 +621,7 @@ async function applyStrike(message, env, settings, reason) {
     await tg.restrictChatMember(env, chatId, user.id, null, until).catch(() => warnRights(env, chatId));
   } else if (decision.action === "ban") {
     await tg.banChatMember(env, chatId, user.id).catch(() => warnRights(env, chatId));
+    await storePut(env, `ban:${chatId}:${user.id}`, { at: Date.now(), reason: String(reason || "").slice(0, 120), name: displayName(user) });
   }
 
   await tg
@@ -504,7 +652,7 @@ async function safeAI(env, chatId, call) {
     if (err instanceof AllProvidersFailed) {
       const diag = env.SHOW_DIAGNOSTICS === "1" ? `\n\n${describeAttempts(err.attempts)}` : "";
       await tg
-        .sendMessage(env, chatId, `The AI models are unavailable right now. Try again in a minute.${diag}`)
+        .sendMessage(env, chatId, `My brain is in the shop for a minute. Try again shortly.${diag}`)
         .catch(() => {});
       return null;
     }
@@ -557,18 +705,25 @@ async function maybeAnswerMention(message, env, text) {
 
 const MODERATION_WORDS = new Set([
   "ban", "unban", "kick", "mute", "unmute", "warn", "warns", "resetwarns", "pin", "del",
+  "promote", "demote",
 ]);
 const NAKED_WORDS = new Set([
   "start", "help", "id", "settings", "welcome", "antilink", "antispam", "words", "stats",
   "rules", "report", "ai", "leaderboard", "lock", "unlock", "ticket", "rank", "rep",
   "daily", "balance", "wallet", "top", "ttt", "rps", "trivia", "truth", "dare", "meme",
   "joke", "userinfo", "whois", "serverinfo", "groupinfo", "resetbal", "work",
+  "notes", "transcribe", "summary", "mutes", "bans", "dashboard",
 ]);
-const OPTIONAL_WORDS = new Set(["ship", "pay", "weather", "crypto", "shorten", "short", "give", "shop", "buy"]);
+const OPTIONAL_WORDS = new Set([
+  "ship", "pay", "weather", "crypto", "shorten", "short", "give", "shop", "buy",
+  "feed", "anticaps", "raid", "digest", "voice", "aimod",
+  "afk", "notify", "tts", "antiforward", "servicemsgs", "rulesgate", "settings", "captcha",
+]);
 const FREETEXT_WORDS = new Set([
   "clear", "slowmode", "logs", "poll", "suggest", "remind",
   "ask", "translate", "setwelcome", "setrules", "allow", "unallow", "addword", "delword",
   "setflood", "setlimits", "model", "summary", "schedule",
+  "filter", "role", "note", "say", "purge", "reply",
 ]);
 
 function parseCommand(text) {
@@ -582,11 +737,17 @@ function parseCommand(text) {
   if (MODERATION_WORDS.has(word)) {
     if (!args) return { name: word, target: null, args: "" };
     const first = args.split(/\s+/)[0];
-    const ok = /^@[A-Za-z0-9_]{3,}$/.test(first) || /^\d{4,}$/.test(first);
+    const ok =
+      /^@[A-Za-z0-9_]{3,}$/.test(first) ||
+      /^\d{4,}$/.test(first) ||
+      /^\d+[mhd]$/i.test(first) ||
+      /^(expiry|expire)$/i.test(first);
     return ok ? { name: word, target: null, args } : null;
   }
   if (NAKED_WORDS.has(word)) {
-    return args ? null : { name: word, target: null, args: "" };
+    if (!args) return { name: word, target: null, args: "" };
+    // Some commands work bare and with arguments (summary, notes, feed...).
+    if (!FREETEXT_WORDS.has(word) && !OPTIONAL_WORDS.has(word)) return null;
   }
   if (word === "quiz" || word === "challenge" || word === "game" || word === "points") {
     return { name: word, target: null, args };
@@ -600,11 +761,54 @@ function parseCommand(text) {
   return null;
 }
 
+function targetFromEntities(message) {
+  const entities = message.entities || message.caption_entities || [];
+  for (const entity of entities) {
+    if (entity.type === "text_mention" && entity.user && entity.user.id) return entity.user;
+  }
+  return null;
+}
+
 function targetUser(message) {
   if (message.reply_to_message && message.reply_to_message.from) return message.reply_to_message.from;
+  const mention = targetFromEntities(message);
+  if (mention) return mention;
   const parts = (message.text || "").trim().split(/\s+/);
-  const arg = parts[1];
-  if (arg && /^\d{5,}$/.test(arg)) return { id: Number(arg), first_name: arg };
+  const arg = (parts[1] || "").replace(/^@/, "");
+  if (/^\d{4,}$/.test(arg)) return { id: Number(arg), first_name: arg };
+  return null;
+}
+
+function targetUsername(message) {
+  const entities = message.entities || message.caption_entities || [];
+  for (const entity of entities) {
+    if (entity.type === "mention") {
+      const text = String(message.text || "").slice(entity.offset + 1, entity.offset + entity.length);
+      if (text) return text.toLowerCase();
+    }
+  }
+  const parts = String(message.text || "").trim().split(/\s+/);
+  const arg = (parts[1] || "").replace(/^@/, "").toLowerCase();
+  return /^[a-z0-9_]{3,}$/.test(arg) && !/^\d+$/.test(arg) ? arg : "";
+}
+
+// Reply, a bare numeric id, or @username. Telegram has no "look up by
+// username" call for bots, so a username is matched against the group's
+// admin list and nothing else.
+async function findTarget(message, env, chatId) {
+  const direct = targetUser(message);
+  if (direct) return direct;
+  const username = targetUsername(message);
+  if (!username) return null;
+  try {
+    const admins = await tg.getChatAdministrators(env, chatId);
+    const hit = (admins || []).find(
+      (entry) => entry.user && String(entry.user.username || "").toLowerCase() === username
+    );
+    if (hit && hit.user) return hit.user;
+  } catch {
+    return null;
+  }
   return null;
 }
 
@@ -1256,6 +1460,1763 @@ async function buyCommand(message, env, chatId, args) {
   );
 }
 
+// --- channel feeds, digests, anti-raid, roles, filters, notes, voice ---------
+
+const FEED_MAX_CHANNELS = 10;
+const GLOBAL_MAX_CHANNELS = 10;
+const FEED_CACHE_MS = 5 * 60 * 1000;
+const KNOWN_CHATS = new Set();
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Every chat that ever talked to the bot, so a global broadcast can reach it.
+// The key name carries the id, so listing keys is enough to send.
+async function rememberChat(env, chat) {
+  if (!env || !env.STATE || !chat || !chat.id) return;
+  const key = `chat:${chat.id}`;
+  if (KNOWN_CHATS.has(key)) return;
+  const existing = await env.STATE.get(key);
+  if (existing) {
+    KNOWN_CHATS.add(key);
+    return;
+  }
+  await env.STATE.put(
+    key,
+    JSON.stringify({ id: chat.id, type: chat.type || "", title: chat.title || chat.username || "", at: Date.now() })
+  );
+  KNOWN_CHATS.add(key);
+}
+
+async function forgetChat(env, chatId) {
+  if (!env || !env.STATE) return;
+  const key = `chat:${chatId}`;
+  await env.STATE.delete(key).catch(() => {});
+  KNOWN_CHATS.delete(key);
+}
+
+async function listKnownChatIds(env) {
+  const keys = await kvList(env, "chat:");
+  return keys.map((key) => key.slice(5)).filter(Boolean);
+}
+
+function feedCacheKey(channelId) {
+  return `yt:${channelId}`;
+}
+
+// One feed read per channel every five minutes is enough: YouTube publishes a
+// video far less often than that, and the RSS endpoint is not ours to hammer.
+async function cachedFeed(env, channelId) {
+  const cached = await storeGet(env, feedCacheKey(channelId));
+  if (cached && cached.at && Date.now() - cached.at < FEED_CACHE_MS && Array.isArray(cached.videos)) return cached;
+  const feed = await fetchFeed(channelId);
+  if (!feed) return cached || null;
+  const fresh = { at: Date.now(), title: feed.title, videos: feed.videos };
+  await storePut(env, feedCacheKey(channelId), fresh, 1800).catch(() => {});
+  return fresh;
+}
+
+function feedHelpText() {
+  return [
+    "<b>Channel feed</b>",
+    "feed add @handle - post this channel's new videos here",
+    "feed list - what this group and the global broadcast follow",
+    "feed remove 1 - stop one channel (number from feed list)",
+    "feed off / feed on - stop or resume posts in this group",
+    "",
+    "<b>Global broadcast</b> (bot owner only)",
+    "feed global add @handle - every new video goes to every chat that uses the bot",
+    "feed global remove UCxxxxxxxxxxxxxxxxxxxxxx",
+    "feed broadcast on|off",
+  ].join("\n");
+}
+
+async function feedOwner(env) {
+  if (env && env.OWNER_ID) return String(env.OWNER_ID);
+  const stored = await storeGet(env, "cfg:owner");
+  return stored && stored.id ? String(stored.id) : "";
+}
+
+async function feedCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+
+  if (sub === "global" || sub === "broadcast") {
+    await globalFeedCommand(message, env, sub === "broadcast" ? parts : parts.slice(1));
+    return;
+  }
+
+  if (sub === "add") {
+    const raw = parts.slice(1).join(" ").trim();
+    if (!raw) {
+      await tg.sendMessage(env, chatId, "Usage: feed add @handle or feed add UCxxxxxxxxxxxxxxxxxxxxxx", replyParams(message));
+      return;
+    }
+    const list = Array.isArray(settings.feed.channels) ? settings.feed.channels : [];
+    if (list.length >= FEED_MAX_CHANNELS) {
+      await tg.sendMessage(env, chatId, `This group already follows ${FEED_MAX_CHANNELS} channels. Remove one first.`, replyParams(message));
+      return;
+    }
+    await tg.sendChatAction(env, chatId, "typing").catch(() => {});
+    const channel = await resolveChannel(raw);
+    if (!channel) {
+      await tg.sendMessage(
+        env,
+        chatId,
+        "I could not find that channel. Use the channel id (starts with UC) or an @handle.",
+        replyParams(message)
+      );
+      return;
+    }
+    const next = list.filter((item) => item.id !== channel.id);
+    next.push({
+      id: channel.id,
+      title: channel.title,
+      handle: channel.handle || "",
+      lastVideoId: channel.lastVideoId || "",
+      addedAt: Date.now(),
+    });
+    await saveSettings(env, chatId, { feed: { channels: next, enabled: true } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      `Added ${escapeHtml(channel.title)}. The next new video gets posted here.`,
+      replyParams(message)
+    );
+    return;
+  }
+
+  if (sub === "remove" || sub === "del" || sub === "delete") {
+    const raw = parts.slice(1).join(" ").trim();
+    if (!raw) {
+      await tg.sendMessage(env, chatId, "Usage: feed remove 1 (the number from feed list)", replyParams(message));
+      return;
+    }
+    const list = Array.isArray(settings.feed.channels) ? settings.feed.channels : [];
+    let next = list;
+    if (/^\d+$/.test(raw)) {
+      const index = Number(raw) - 1;
+      if (index < 0 || index >= list.length) {
+        await tg.sendMessage(env, chatId, "There is no channel with that number. Type feed list.", replyParams(message));
+        return;
+      }
+      next = list.filter((_, i) => i !== index);
+    } else {
+      const needle = raw.toLowerCase().replace(/^@/, "");
+      next = list.filter(
+        (item) => item.id !== raw && String(item.handle || "").toLowerCase() !== needle && String(item.title || "").toLowerCase() !== needle
+      );
+      if (next.length === list.length) {
+        await tg.sendMessage(env, chatId, `This group does not follow ${escapeHtml(raw)}.`, replyParams(message));
+        return;
+      }
+    }
+    await saveSettings(env, chatId, { feed: { channels: next } });
+    await tg.sendMessage(env, chatId, `Removed. ${next.length} channel(s) left in this group.`, replyParams(message));
+    return;
+  }
+
+  if (sub === "on" || sub === "off") {
+    await saveSettings(env, chatId, { feed: { enabled: sub === "on" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      sub === "on" ? "Feed posts on for this group." : "Feed posts off for this group. The subscriptions are kept.",
+      replyParams(message)
+    );
+    return;
+  }
+
+  if (sub === "list") {
+    const global = (await storeGet(env, "cfg:feed")) || { channels: [] };
+    const globalChannels = Array.isArray(global.channels) ? global.channels : [];
+    const own = Array.isArray(settings.feed.channels) ? settings.feed.channels : [];
+    const lines = ["<b>Global broadcast</b>", `Broadcast: ${global.broadcast === false ? "off" : "on"}`];
+    lines.push(
+      globalChannels.length
+        ? globalChannels.map((item) => `- ${escapeHtml(item.title || item.id)} (${item.id})`).join("\n")
+        : "- no channels subscribed"
+    );
+    lines.push("", "<b>This group</b>", `Posts: ${settings.feed.enabled ? "on" : "off"}`);
+    lines.push(
+      own.length
+        ? own.map((item, i) => `${i + 1}. ${escapeHtml(item.title || item.id)} (${item.id})`).join("\n")
+        : "- no channels subscribed"
+    );
+    await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+
+  await tg.sendMessage(env, chatId, feedHelpText(), { parse_mode: "HTML", ...replyParams(message) });
+}
+
+async function globalFeedCommand(message, env, rest) {
+  const chatId = message.chat.id;
+  const sub = (rest[0] || "").toLowerCase();
+  const owner = await feedOwner(env);
+  if (owner && String(owner) !== String(message.from.id)) {
+    await tg.sendMessage(
+      env,
+      chatId,
+      `The global broadcast is controlled by the bot owner (id ${owner}).`,
+      replyParams(message)
+    );
+    return;
+  }
+  if (!owner) await storePut(env, "cfg:owner", { id: message.from.id, at: Date.now() });
+
+  const cfg = (await storeGet(env, "cfg:feed")) || { broadcast: true, channels: [] };
+  const channels = Array.isArray(cfg.channels) ? cfg.channels : [];
+
+  if (sub === "broadcast") {
+    const value = (rest[1] || "").toLowerCase();
+    if (value !== "on" && value !== "off") {
+      await tg.sendMessage(
+        env,
+        chatId,
+        `Global broadcast is ${cfg.broadcast === false ? "off" : "on"}.\nUse: feed broadcast on|off`,
+        replyParams(message)
+      );
+      return;
+    }
+    await storePut(env, "cfg:feed", { ...cfg, channels, broadcast: value === "on" });
+    await tg.sendMessage(
+      env,
+      chatId,
+      value === "on" ? "Global broadcast on." : "Global broadcast off. The channels stay subscribed.",
+      replyParams(message)
+    );
+    return;
+  }
+
+  if (sub === "add") {
+    const raw = rest.slice(1).join(" ").trim();
+    if (!raw) {
+      await tg.sendMessage(env, chatId, "Usage: feed global add @handle", replyParams(message));
+      return;
+    }
+    if (channels.length >= GLOBAL_MAX_CHANNELS) {
+      await tg.sendMessage(env, chatId, `The global broadcast already follows ${GLOBAL_MAX_CHANNELS} channels.`, replyParams(message));
+      return;
+    }
+    await tg.sendChatAction(env, chatId, "typing").catch(() => {});
+    const channel = await resolveChannel(raw);
+    if (!channel) {
+      await tg.sendMessage(env, chatId, "I could not find that channel. Use the channel id (starts with UC) or an @handle.", replyParams(message));
+      return;
+    }
+    const next = channels.filter((item) => item.id !== channel.id);
+    next.push({
+      id: channel.id,
+      title: channel.title,
+      handle: channel.handle || "",
+      lastVideoId: channel.lastVideoId || "",
+      addedAt: Date.now(),
+    });
+    await storePut(env, "cfg:feed", { ...cfg, channels: next, broadcast: cfg.broadcast !== false });
+    await tg.sendMessage(
+      env,
+      chatId,
+      `Global: ${escapeHtml(channel.title)} added. New videos go to every chat that uses the bot.`,
+      replyParams(message)
+    );
+    return;
+  }
+
+  if (sub === "remove" || sub === "del" || sub === "delete") {
+    const raw = rest.slice(1).join(" ").trim().toLowerCase().replace(/^@/, "");
+    const next = channels.filter(
+      (item) => item.id.toLowerCase() !== raw && String(item.handle || "").toLowerCase() !== raw
+    );
+    if (!raw || next.length === channels.length) {
+      await tg.sendMessage(env, chatId, "Usage: feed global remove UCxxxxxxxxxxxxxxxxxxxxxx", replyParams(message));
+      return;
+    }
+    await storePut(env, "cfg:feed", { ...cfg, channels: next });
+    await tg.sendMessage(env, chatId, "Removed from the global broadcast.", replyParams(message));
+    return;
+  }
+
+  const lines = [
+    "<b>Global broadcast</b>",
+    `Broadcast: ${cfg.broadcast === false ? "off" : "on"}`,
+    channels.length
+      ? channels.map((item) => `- ${escapeHtml(item.title || item.id)} (${item.id})`).join("\n")
+      : "- no channels subscribed",
+    "",
+    "feed global add @handle, feed global remove <id>, feed broadcast on|off",
+  ];
+  await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+}
+
+async function broadcastVideo(env, channel, video) {
+  const chatIds = await listKnownChatIds(env);
+  if (!chatIds.length) {
+    console.log("feed broadcast: no chats registered yet", channel.id, video.id);
+    return { sent: 0, dropped: 0 };
+  }
+  const text = [
+    `<b>New video from ${escapeHtml(channel.title || "a channel")}</b>`,
+    escapeHtml(video.title),
+    video.link,
+  ].join("\n");
+  let sent = 0;
+  let dropped = 0;
+  for (const chatId of chatIds) {
+    try {
+      await tg.sendMessage(env, chatId, text, { parse_mode: "HTML" });
+      sent += 1;
+    } catch (err) {
+      const detail = String((err && err.body) || (err && err.message) || "");
+      if (/blocked|kicked|chat not found|deactivated|not a member|chat_id is empty/i.test(detail)) {
+        await forgetChat(env, chatId);
+        dropped += 1;
+      }
+    }
+    // Telegram allows roughly 30 messages a second overall. 45ms between sends
+    // keeps a broadcast well inside that.
+    await sleep(45);
+  }
+  console.log(`feed broadcast ${channel.id} ${video.id}: sent ${sent}, dropped ${dropped}`);
+  return { sent, dropped };
+}
+
+async function runGlobalFeed(env) {
+  const cfg = await storeGet(env, "cfg:feed");
+  if (!cfg || !Array.isArray(cfg.channels) || !cfg.channels.length) return;
+  let changed = false;
+  for (const channel of cfg.channels) {
+    const feed = await cachedFeed(env, channel.id);
+    if (!feed) continue;
+    const picked = pickNewVideos(feed.videos, channel.lastVideoId);
+    if (picked.videos.length && cfg.broadcast !== false) {
+      for (const video of picked.videos) await broadcastVideo(env, channel, video);
+    }
+    if (picked.nextLastId && picked.nextLastId !== channel.lastVideoId) {
+      channel.lastVideoId = picked.nextLastId;
+      changed = true;
+    }
+  }
+  if (changed) await storePut(env, "cfg:feed", cfg);
+}
+
+async function runGroupFeeds(env) {
+  const keys = await kvList(env, "g:");
+  if (!keys.length) return;
+  const cache = new Map();
+  for (const key of keys) {
+    const chatId = key.slice(2);
+    const settings = await getSettings(env, chatId).catch(() => null);
+    const feed = settings && settings.feed;
+    if (!feed || feed.enabled === false || !Array.isArray(feed.channels) || !feed.channels.length) continue;
+    let changed = false;
+    for (const channel of feed.channels) {
+      let data = cache.get(channel.id);
+      if (data === undefined) {
+        data = await cachedFeed(env, channel.id);
+        cache.set(channel.id, data);
+      }
+      if (!data) continue;
+      const picked = pickNewVideos(data.videos, channel.lastVideoId);
+      for (const video of picked.videos) {
+        await tg
+          .sendMessage(
+            env,
+            chatId,
+            `<b>New video from ${escapeHtml(channel.title || data.title || "the channel")}</b>\n${escapeHtml(video.title)}\n${video.link}`,
+            { parse_mode: "HTML" }
+          )
+          .catch(() => {});
+      }
+      if (picked.nextLastId && picked.nextLastId !== channel.lastVideoId) {
+        channel.lastVideoId = picked.nextLastId;
+        changed = true;
+      }
+    }
+    if (changed) await saveSettings(env, chatId, { feed: { channels: feed.channels } });
+  }
+}
+
+// --- daily digest ------------------------------------------------------------
+
+async function digestCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+  const current = settings.digest || {};
+
+  if (sub === "on") {
+    if (!current.time) {
+      await tg.sendMessage(env, chatId, "Set the hour first: digest time 20:00 (UTC).", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { digest: { enabled: true } });
+    await tg.sendMessage(env, chatId, `Daily digest on at ${current.time} UTC.`, replyParams(message));
+    return;
+  }
+  if (sub === "off") {
+    await saveSettings(env, chatId, { digest: { enabled: false } });
+    await tg.sendMessage(env, chatId, "Daily digest off.", replyParams(message));
+    return;
+  }
+  if (sub === "time") {
+    const match = (parts[1] || "").match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+    if (!match) {
+      await tg.sendMessage(env, chatId, "Usage: digest time 20:00 (24h, UTC)", replyParams(message));
+      return;
+    }
+    const time = `${match[1].padStart(2, "0")}:${match[2]}`;
+    await saveSettings(env, chatId, { digest: { time, enabled: true } });
+    await tg.sendMessage(env, chatId, `Daily digest on at ${time} UTC.`, replyParams(message));
+    return;
+  }
+  if (sub === "count") {
+    const value = Number(parts[1]);
+    if (!Number.isInteger(value) || value < 10 || value > 200) {
+      await tg.sendMessage(env, chatId, "Usage: digest count 50 (10 to 200 messages)", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { digest: { count: value } });
+    await tg.sendMessage(env, chatId, `The digest covers the last ${value} messages.`, replyParams(message));
+    return;
+  }
+  await tg.sendMessage(
+    env,
+    chatId,
+    [
+      `Daily digest: ${current.enabled ? `on at ${current.time} UTC` : "off"}`,
+      `Messages covered: ${current.count || 50}`,
+      "",
+      "digest on | digest off | digest time 20:00 | digest count 50",
+    ].join("\n"),
+    replyParams(message)
+  );
+}
+
+async function runDigests(env) {
+  const keys = await kvList(env, "g:");
+  if (!keys.length) return;
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const hhmm = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
+  for (const key of keys) {
+    const chatId = key.slice(2);
+    const settings = await getSettings(env, chatId).catch(() => null);
+    const digest = settings && settings.digest;
+    if (!digest || !digest.enabled || !digest.time || digest.time !== hhmm) continue;
+    if (digest.lastRun === today) continue;
+    const entries = await readLog(env, chatId, Math.min(200, Number(digest.count) || 50));
+    if (entries.length < 3) {
+      await saveSettings(env, chatId, { digest: { lastRun: today } });
+      continue;
+    }
+    let text = "";
+    try {
+      const out = await summarize(env, { entries, preferred: settings.ai.provider });
+      text = out.text;
+    } catch {
+      text = "";
+    }
+    if (text) {
+      await tg
+        .sendMessage(env, chatId, `<b>Daily digest</b> (last ${entries.length} messages)\n${text}`, { parse_mode: "HTML" })
+        .catch(() => {});
+    }
+    await saveSettings(env, chatId, { digest: { lastRun: today } });
+  }
+}
+
+// --- anti-raid ---------------------------------------------------------------
+
+async function raidCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+  const current = settings.raid || {};
+
+  if (sub === "on" || sub === "off") {
+    await saveSettings(env, chatId, { raid: { enabled: sub === "on" } });
+    await tg.sendMessage(env, chatId, sub === "on" ? "Anti-raid on." : "Anti-raid off.", replyParams(message));
+    return;
+  }
+  if (sub === "threshold" || sub === "limit") {
+    const value = Number(parts[1]);
+    if (!Number.isInteger(value) || value < 3 || value > 500) {
+      await tg.sendMessage(env, chatId, "Usage: raid threshold 20 (3 to 500 joins in one minute)", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { raid: { threshold: value } });
+    await tg.sendMessage(env, chatId, `Anti-raid threshold: ${value} joins in one minute.`, replyParams(message));
+    return;
+  }
+  await tg.sendMessage(
+    env,
+    chatId,
+    [
+      `Anti-raid: ${current.enabled === false ? "off" : "on"}${current.locked ? " (the group is locked now)" : ""}`,
+      `Threshold: ${current.threshold || 20} joins in one minute`,
+      "",
+      "raid on | raid off | raid threshold 20 | unlock (to reopen a locked group)",
+    ].join("\n"),
+    replyParams(message)
+  );
+}
+
+async function noteJoinForRaid(env, chat, settings) {
+  const raid = (settings && settings.raid) || {};
+  if (raid.enabled === false) return null;
+  const chatId = chat.id;
+  const threshold = Math.max(3, Number(raid.threshold) || 20);
+  let count = 1;
+  if (env.STATE) {
+    const minute = Math.floor(Date.now() / 60000);
+    const key = `raid:${chatId}:${minute}`;
+    count = Number((await env.STATE.get(key)) || 0) + 1;
+    await env.STATE.put(key, String(count), { expirationTtl: 900 }).catch(() => {});
+  }
+  if (raid.locked) return { locked: true, count };
+  if (count < threshold) return { locked: false, count };
+
+  let locked = false;
+  try {
+    await tg.api(env, "setChatPermissions", { chat_id: chatId, permissions: { can_send_messages: false } });
+    locked = true;
+  } catch {
+    await warnRights(env, chatId);
+  }
+  await saveSettings(env, chatId, { raid: { locked } });
+  const line = locked
+    ? `Anti-raid: ${count} members joined within a minute (limit ${threshold}). The group is locked. An admin can run unlock.`
+    : `Anti-raid: ${count} members joined within a minute (limit ${threshold}). I could not lock the group; give me the restrict permission.`;
+  await tg.sendMessage(env, chatId, line).catch(() => {});
+  return { locked, count };
+}
+
+// --- anti-caps ---------------------------------------------------------------
+
+function isMostlyCaps(text, cfg) {
+  const minLength = Number(cfg && cfg.minLength) || 12;
+  const percent = Number(cfg && cfg.percent) || 70;
+  const clean = String(text || "").trim();
+  if (clean.length < minLength) return false;
+  const letters = clean.match(/[A-Za-z]/g) || [];
+  if (letters.length < 8) return false;
+  const upper = letters.filter((letter) => letter >= "A" && letter <= "Z").length;
+  return (upper / letters.length) * 100 >= percent;
+}
+
+async function anticapsCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+  const current = settings.anticaps || {};
+
+  if (sub === "on" || sub === "off") {
+    await saveSettings(env, chatId, { anticaps: { enabled: sub === "on" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      sub === "on"
+        ? `Anti-caps on: messages that are mostly capitals (${current.minLength || 12}+ characters, ${current.percent || 70}% capitals) are deleted with a warning.`
+        : "Anti-caps off.",
+      replyParams(message)
+    );
+    return;
+  }
+  const minLength = Number(parts[0]);
+  const percent = Number(parts[1]);
+  if (Number.isInteger(minLength) && Number.isInteger(percent) && minLength >= 5 && minLength <= 200 && percent >= 50 && percent <= 100) {
+    await saveSettings(env, chatId, { anticaps: { minLength, percent } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      `Anti-caps: messages of ${minLength}+ characters with ${percent}% capitals are removed.`,
+      replyParams(message)
+    );
+    return;
+  }
+  await tg.sendMessage(
+    env,
+    chatId,
+    [
+      `Anti-caps: ${current.enabled ? "on" : "off"}`,
+      `Rule: ${current.minLength || 12}+ characters and ${current.percent || 70}% capitals`,
+      "",
+      "anticaps on | anticaps off | anticaps 15 80 (characters and percentage)",
+    ].join("\n"),
+    replyParams(message)
+  );
+}
+
+// --- AI moderation -----------------------------------------------------------
+
+async function aiVerdict(env, chatId, text) {
+  if (!allowCheck(chatId)) return null;
+  try {
+    return await classifyMessage(env, text);
+  } catch {
+    return null;
+  }
+}
+
+async function aimodCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const value = String(args || "").trim().toLowerCase();
+  if (value === "on" || value === "off") {
+    await saveSettings(env, chatId, { antispam: { ai: value === "on" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      value === "on"
+        ? "AI moderation on: messages that pass the keyword and link rules get a second look from the model."
+        : "AI moderation off. Keyword, link, flood and forward rules still run.",
+      replyParams(message)
+    );
+    return;
+  }
+  await tg.sendMessage(
+    env,
+    chatId,
+    [
+      `AI moderation: ${settings.antispam.ai === false ? "off" : "on"}`,
+      `Runs only while anti-spam is on: ${settings.antispam.enabled ? "yes" : "no"}`,
+      "",
+      "aimod on | aimod off",
+    ].join("\n"),
+    replyParams(message)
+  );
+}
+
+// --- roles by XP level -------------------------------------------------------
+
+async function roleCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+  const list = Array.isArray(settings.roles.items) ? settings.roles.items : [];
+
+  if (sub === "add" || sub === "set") {
+    const level = Number(parts[1]);
+    const role = parts.slice(2).join(" ").trim();
+    if (!Number.isInteger(level) || level < 1 || level > 200 || !role) {
+      await tg.sendMessage(env, chatId, "Usage: role add 5 Regular (level and role name)", replyParams(message));
+      return;
+    }
+    const next = list.filter((item) => Number(item.level) !== level);
+    next.push({ level, role: role.slice(0, 32) });
+    next.sort((a, b) => a.level - b.level);
+    await saveSettings(env, chatId, { roles: { items: next.slice(-30) } });
+    await tg.sendMessage(env, chatId, `Level ${level} now gives the role "${escapeHtml(role.slice(0, 32))}".`, {
+      parse_mode: "HTML",
+      ...replyParams(message),
+    });
+    return;
+  }
+  if (sub === "del" || sub === "delete" || sub === "remove") {
+    const level = Number(parts[1]);
+    const next = list.filter((item) => Number(item.level) !== level);
+    if (!Number.isInteger(level) || next.length === list.length) {
+      await tg.sendMessage(env, chatId, "Usage: role del 5", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { roles: { items: next } });
+    await tg.sendMessage(env, chatId, `Role for level ${level} removed.`, replyParams(message));
+    return;
+  }
+  const lines = ["<b>Roles by level</b>"];
+  lines.push(
+    list.length
+      ? list.map((item) => `Level ${item.level}: ${escapeHtml(item.role)}`).join("\n")
+      : "No roles yet. Add one with: role add 5 Regular"
+  );
+  lines.push("", "role add 5 Regular | role del 5 | role list");
+  await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+}
+
+async function grantRole(env, chatId, user, level, settings) {
+  const list = (settings.roles && settings.roles.items) || [];
+  if (!list.length || !user || !user.id) return;
+  const hit = list
+    .filter((item) => Number(item.level) <= level)
+    .sort((a, b) => Number(b.level) - Number(a.level))[0];
+  if (!hit) return;
+  const key = `role:${chatId}:${user.id}`;
+  const stored = await storeGet(env, key);
+  if (stored && stored.role === hit.role && Number(stored.level) >= Number(hit.level)) return;
+  await storePut(env, key, { role: hit.role, level: hit.level, at: Date.now() });
+
+  let titleSet = false;
+  try {
+    const member = await tg.getChatMember(env, chatId, user.id);
+    if (member && member.status === "administrator") {
+      await tg.api(env, "setChatAdministratorCustomTitle", {
+        chat_id: chatId,
+        user_id: user.id,
+        custom_title: String(hit.role).slice(0, 16),
+      });
+      titleSet = true;
+    }
+  } catch {
+    titleSet = false;
+  }
+  const note = titleSet ? "" : " Telegram only shows custom titles on admins, so the role is kept and shown in rank.";
+  await tg
+    .sendMessage(
+      env,
+      chatId,
+      `${mention(user)} reached level ${level} and earned the role ${escapeHtml(hit.role)}.${note}`,
+      { parse_mode: "HTML" }
+    )
+    .catch(() => {});
+}
+
+// --- auto-replies ------------------------------------------------------------
+
+async function filterCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+  const items = Array.isArray(settings.filters.items) ? settings.filters.items : [];
+
+  if (sub === "add" || sub === "set") {
+    const rest = String(args).trim().slice(parts[0].length).trim();
+    const pieces = rest.split("|");
+    const trigger = (pieces[0] || "").trim().toLowerCase();
+    const response = pieces.slice(1).join("|").trim();
+    if (!trigger || !response) {
+      await tg.sendMessage(env, chatId, "Usage: filter add trigger | response", replyParams(message));
+      return;
+    }
+    if (trigger.length < 2 || trigger.length > 60) {
+      await tg.sendMessage(env, chatId, "The trigger must be between 2 and 60 characters.", replyParams(message));
+      return;
+    }
+    const next = items.filter((item) => item.trigger !== trigger);
+    if (next.length >= 30) {
+      await tg.sendMessage(env, chatId, "There are already 30 auto-replies. Remove one first.", replyParams(message));
+      return;
+    }
+    next.push({ trigger, response: response.slice(0, 600) });
+    await saveSettings(env, chatId, { filters: { items: next } });
+    await tg.sendMessage(env, chatId, `Auto-reply saved for "${escapeHtml(trigger)}".`, {
+      parse_mode: "HTML",
+      ...replyParams(message),
+    });
+    return;
+  }
+  if (sub === "del" || sub === "delete" || sub === "remove") {
+    const trigger = String(args).trim().slice(parts[0].length).trim().toLowerCase();
+    const next = items.filter((item) => item.trigger !== trigger);
+    if (!trigger || next.length === items.length) {
+      await tg.sendMessage(env, chatId, "Usage: filter del trigger", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { filters: { items: next } });
+    await tg.sendMessage(env, chatId, `Auto-reply for "${escapeHtml(trigger)}" removed.`, {
+      parse_mode: "HTML",
+      ...replyParams(message),
+    });
+    return;
+  }
+  if (sub === "clear") {
+    await saveSettings(env, chatId, { filters: { items: [] } });
+    await tg.sendMessage(env, chatId, "All auto-replies removed.", replyParams(message));
+    return;
+  }
+  const lines = ["<b>Auto-replies</b>"];
+  lines.push(
+    items.length
+      ? items.map((item, i) => `${i + 1}. ${escapeHtml(item.trigger)} -> ${escapeHtml(item.response.slice(0, 80))}`).join("\n")
+      : "No auto-replies yet."
+  );
+  lines.push("", "filter add trigger | response | filter list | filter del trigger");
+  await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+}
+
+async function maybeFilterReply(message, env, text) {
+  const from = message.from || {};
+  if (!from.id || from.is_bot) return false;
+  const settings = await getSettings(env, message.chat.id);
+  const items = (settings.filters && settings.filters.items) || [];
+  if (!items.length) return false;
+  const lower = String(text || "").toLowerCase();
+  const hit = items.find((item) => item && item.trigger && lower.includes(String(item.trigger).toLowerCase()));
+  if (!hit) return false;
+  if (cooling(`filter:${message.chat.id}:${hit.trigger}`, 30000)) return false;
+  await tg.sendMessage(env, message.chat.id, String(hit.response).slice(0, 900), replyParams(message)).catch(() => {});
+  return true;
+}
+
+// --- notes -------------------------------------------------------------------
+
+async function noteCommand(message, env, args, isGroup) {
+  const chatId = message.chat.id;
+  if (!isGroup) {
+    await tg.sendMessage(env, chatId, "Notes work inside groups.", replyParams(message));
+    return;
+  }
+  const settings = await getSettings(env, chatId);
+  const items = Array.isArray(settings.notes.items) ? settings.notes.items : [];
+  const raw = String(args || "").trim();
+  const parts = raw.split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+
+  if (!raw) {
+    const lines = ["<b>Notes</b>"];
+    lines.push(
+      items.length ? items.map((item) => `- ${escapeHtml(item.name)}`).join("\n") : "No notes saved yet."
+    );
+    lines.push("", "note save name | text (admins) | note name | notes");
+    await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+
+  if (sub === "save" || sub === "add" || sub === "set" || sub === "del" || sub === "delete") {
+    if (!(await requireAdmin(message, env))) {
+      await tg.sendMessage(env, chatId, "Saving notes is for admins only.", replyParams(message));
+      return;
+    }
+    if (sub === "del" || sub === "delete") {
+      const name = raw.slice(parts[0].length).trim().toLowerCase();
+      const next = items.filter((item) => item.name !== name);
+      if (!name || next.length === items.length) {
+        await tg.sendMessage(env, chatId, "Usage: note del name", replyParams(message));
+        return;
+      }
+      await saveSettings(env, chatId, { notes: { items: next } });
+      await tg.sendMessage(env, chatId, `Note "${escapeHtml(name)}" deleted.`, { parse_mode: "HTML", ...replyParams(message) });
+      return;
+    }
+    const rest = raw.slice(parts[0].length).trim();
+    const pieces = rest.split("|");
+    const name = (pieces[0] || "").trim().toLowerCase().slice(0, 40);
+    const body = pieces.slice(1).join("|").trim();
+    if (!name || !body) {
+      await tg.sendMessage(env, chatId, "Usage: note save name | text", replyParams(message));
+      return;
+    }
+    const next = items.filter((item) => item.name !== name);
+    if (next.length >= 50) {
+      await tg.sendMessage(env, chatId, "There are already 50 notes. Delete one first.", replyParams(message));
+      return;
+    }
+    next.push({ name, text: body.slice(0, 1500), by: displayName(message.from || {}), at: Date.now() });
+    await saveSettings(env, chatId, { notes: { items: next } });
+    await tg.sendMessage(env, chatId, `Note "${escapeHtml(name)}" saved.`, { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+
+  if (sub === "list") {
+    const lines = ["<b>Notes</b>"];
+    lines.push(items.length ? items.map((item) => `- ${escapeHtml(item.name)}`).join("\n") : "No notes saved yet.");
+    await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+
+  const name = raw.toLowerCase();
+  const found = items.find((item) => item.name === name);
+  if (!found) {
+    await tg.sendMessage(
+      env,
+      chatId,
+      items.length
+        ? `No note called "${escapeHtml(name)}". Notes: ${items.map((item) => item.name).join(", ")}`
+        : "No notes saved yet. Admins can add one with: note save name | text",
+      { parse_mode: "HTML", ...replyParams(message) }
+    );
+    return;
+  }
+  await tg.sendMessage(env, chatId, `<b>${escapeHtml(found.name)}</b>\n${escapeHtml(found.text)}`, {
+    parse_mode: "HTML",
+    ...replyParams(message),
+  });
+}
+
+// --- voice notes -------------------------------------------------------------
+
+async function voiceCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const first = (parts[0] || "").toLowerCase();
+  if (first === "every") {
+    const rest = String(args).trim().slice(5).trim();
+    if (/^off$/i.test(rest)) {
+      await saveSettings(env, chatId, { voiceAnnounce: { time: "", text: "", lastRun: "" } });
+      await tg.sendMessage(env, chatId, "Recurring voice note cleared.", replyParams(message));
+      return;
+    }
+    const match = rest.match(/^(\d{1,2}:\d{2})\s+([\s\S]+)$/);
+    if (!match) {
+      await tg.sendMessage(env, chatId, "Usage: voice every 09:00 Good morning, everyone. (UTC)", replyParams(message));
+      return;
+    }
+    const [hh, mm] = match[1].split(":");
+    const time = `${hh.padStart(2, "0")}:${mm}`;
+    await saveSettings(env, chatId, { voiceAnnounce: { time, text: match[2].slice(0, 500), lastRun: "" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      `Recurring voice note set for ${time} UTC. Turn text to speech on with tts on, and it will actually speak.`,
+      replyParams(message)
+    );
+    return;
+  }
+  if (first === "reply") {
+    const on = (parts[1] || "").toLowerCase();
+    if (on !== "on" && on !== "off") {
+      await tg.sendMessage(env, chatId, `Voice replies: ${settings.voice && settings.voice.reply ? "on" : "off"}\nUse: voice reply on|off`, replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { voice: { reply: on === "on" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      on === "on" ? "Voice replies on: reply to me with a voice note and I answer with one." : "Voice replies off.",
+      replyParams(message)
+    );
+    return;
+  }
+  const value = String(args || "").trim().toLowerCase();
+  if (value === "on" || value === "off") {
+    await saveSettings(env, chatId, { voice: { enabled: value === "on" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      value === "on"
+        ? "Voice transcription on. Reply to a voice note with transcribe to read it out."
+        : "Voice transcription off.",
+      replyParams(message)
+    );
+    return;
+  }
+  await tg.sendMessage(
+    env,
+    chatId,
+    [
+      `Voice transcription: ${settings.voice.enabled ? "on" : "off"}`,
+      "Members reply to a voice note with transcribe.",
+      "",
+      "voice on | voice off",
+    ].join("\n"),
+    replyParams(message)
+  );
+}
+
+function toBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function transcribeCommand(message, env, isGroup) {
+  const chatId = message.chat.id;
+  if (!isGroup) {
+    await tg.sendMessage(env, chatId, "Voice transcription works inside groups.", replyParams(message));
+    return;
+  }
+  const settings = await getSettings(env, chatId);
+  if (!settings.voice || !settings.voice.enabled) {
+    await tg.sendMessage(env, chatId, "Voice transcription is off in this group. Admins: voice on", replyParams(message));
+    return;
+  }
+  const target = message.reply_to_message;
+  const voice = target && (target.voice || target.audio || target.video_note);
+  if (!voice) {
+    await tg.sendMessage(env, chatId, "Reply to a voice note with transcribe.", replyParams(message));
+    return;
+  }
+  if (Number(voice.duration) > 600) {
+    await tg.sendMessage(env, chatId, "That voice note is longer than ten minutes. Keep it shorter.", replyParams(message));
+    return;
+  }
+  const wait = cooling(`voice:${chatId}:${message.from && message.from.id}`, 20000);
+  if (wait) {
+    await tg.sendMessage(env, chatId, `A transcription just ran. Wait ${wait}s.`, replyParams(message));
+    return;
+  }
+  await tg.sendChatAction(env, chatId, "typing").catch(() => {});
+
+  let file = null;
+  try {
+    file = await tg.getFile(env, voice.file_id);
+  } catch {
+    file = null;
+  }
+  if (!file || !file.file_path) {
+    await tg.sendMessage(env, chatId, "I could not fetch that voice note from Telegram.", replyParams(message));
+    return;
+  }
+  if (Number(file.file_size) > 18 * 1024 * 1024) {
+    await tg.sendMessage(env, chatId, "That file is too large to transcribe.", replyParams(message));
+    return;
+  }
+  let buffer = null;
+  try {
+    const res = await fetch(tg.fileUrl(env, file.file_path));
+    if (!res.ok) throw new Error(`download ${res.status}`);
+    buffer = await res.arrayBuffer();
+  } catch {
+    buffer = null;
+  }
+  if (!buffer) {
+    await tg.sendMessage(env, chatId, "I could not download that voice note.", replyParams(message));
+    return;
+  }
+
+  const mimeType = voice.mime_type || (voice.video_note ? "video/mp4" : "audio/ogg");
+  let transcript = "";
+  try {
+    transcript = await transcribeAudio(env, { data: toBase64(buffer), mimeType });
+  } catch (err) {
+    const detail = env.SHOW_DIAGNOSTICS === "1" && err ? `\n\n${String(err.message || err).slice(0, 160)}` : "";
+    await tg.sendMessage(env, chatId, `Transcription failed.${detail}`, replyParams(message));
+    return;
+  }
+  const clean = String(transcript || "").trim();
+  if (!clean || /^\(no speech\)$/i.test(clean)) {
+    await tg.sendMessage(env, chatId, "I could not hear any speech in that voice note.", replyParams(message));
+    return;
+  }
+  await tg.sendMessage(env, chatId, `<b>Transcript</b>\n${escapeHtml(clean.slice(0, 3500))}`, {
+    parse_mode: "HTML",
+    ...replyParams(message),
+  });
+}
+
+// --- away, mutes, purge, dashboard, settings io, voice -----------------------
+
+function afkKey(chatId, userId) {
+  return `afk:${chatId}:${userId}`;
+}
+
+// --- Astraea listens ---------------------------------------------------------
+
+async function transcribeVoiceFile(env, voice) {
+  if (Number(voice.duration) > 600) return null;
+  let file = null;
+  try {
+    file = await tg.getFile(env, voice.file_id);
+  } catch {
+    return null;
+  }
+  if (!file || !file.file_path) return null;
+  if (Number(file.file_size) > 18 * 1024 * 1024) return null;
+  let buffer = null;
+  try {
+    const res = await fetch(tg.fileUrl(env, file.file_path));
+    if (!res.ok) return null;
+    buffer = await res.arrayBuffer();
+  } catch {
+    return null;
+  }
+  try {
+    const text = await transcribeAudio(env, { data: toBase64(buffer), mimeType: voice.mime_type || "audio/ogg" });
+    const clean = String(text || "").trim();
+    if (!clean || /^\(no speech\)$/i.test(clean)) return null;
+    return clean.slice(0, 3500);
+  } catch {
+    return null;
+  }
+}
+
+// A one-line answer read aloud sounds like a machine. This asks for two to
+// four spoken sentences while the text answer stays short.
+async function spokenAnswer(env, text) {
+  try {
+    const out = await runChat(env, {
+      messages: [
+        {
+          role: "system",
+          content:
+            "You write what Astraea says out loud: a warm, playful group assistant. Two to four short sentences of natural spoken English. No lists, no emoji, no stage directions, no quotes. Say only the words she should speak.",
+        },
+        { role: "user", content: String(text || "").slice(0, 1200) },
+      ],
+      maxTokens: 220,
+    });
+    const clean = String((out && out.text) || "").trim();
+    return clean.length > 20 ? clean.slice(0, 700) : String(text || "").slice(0, 700);
+  } catch {
+    return String(text || "").slice(0, 700);
+  }
+}
+
+async function handleVoiceNote(message, env, isGroup) {
+  const chatId = message.chat.id;
+  const voice = message.voice || message.audio || message.video_note;
+  if (!voice) return false;
+  const settings = await getSettings(env, chatId);
+  if (isGroup) {
+    const aimedAtHer = Boolean(message.reply_to_message && message.reply_to_message.from && message.reply_to_message.from.is_bot);
+    if (!(settings.voice && settings.voice.reply) || !aimedAtHer) return false;
+  }
+  const wait = cooling(`vnote:${chatId}:${message.from && message.from.id}`, 15000);
+  if (wait) return false;
+  await tg.sendChatAction(env, chatId, "typing").catch(() => {});
+  const transcript = await transcribeVoiceFile(env, voice);
+  if (!transcript) {
+    await tg.sendMessage(env, chatId, "I could not hear that one. Try again, or type it.", replyParams(message)).catch(() => {});
+    return true;
+  }
+  let answer = "";
+  try {
+    const entries = await readLog(env, chatId, 10);
+    const result = await ask(env, { question: transcript, entries, preferred: settings.ai.provider });
+    answer = String((result && result.text) || "").trim();
+  } catch {
+    answer = "";
+  }
+  if (!answer) {
+    await tg.sendMessage(env, chatId, "My brain is in the shop for a minute. Try again shortly.", replyParams(message)).catch(() => {});
+    return true;
+  }
+  await tg.sendMessage(env, chatId, answer.slice(0, 3500), replyParams(message)).catch(() => {});
+  if (ttsAvailable(env)) {
+    const script = await spokenAnswer(env, answer);
+    await sendTts(env, chatId, script, { replyTo: message.message_id, speaker: settings.tts.voice }).catch(() => {});
+  }
+  return true;
+}
+
+const PROMOTE_RIGHTS = {
+  is_anonymous: false,
+  can_manage_chat: true,
+  can_delete_messages: true,
+  can_restrict_members: true,
+  can_invite_users: true,
+  can_pin_messages: true,
+  can_manage_video_chats: true,
+  can_change_info: false,
+  can_promote_members: false,
+};
+
+function rightsHint(err) {
+  const detail = String((err && (err.body || err.message)) || "").toLowerCase();
+  if (detail.includes("chat_admin_required") || detail.includes("not enough rights")) {
+    return 'I am missing an admin right here: I need "Add new admins" and "Restrict members".';
+  }
+  if (detail.includes("user is an administrator")) return "They are already an admin.";
+  if (detail.includes("user_admin_invalid") || detail.includes("chat owner")) return "Telegram will not let me touch the group owner.";
+  if (detail.includes("custom_title") || detail.includes("custom title")) return 'Custom titles need a bot with the "Add new admins" right.';
+  if (detail.includes("user not found") || detail.includes("participant")) return "Telegram does not know that id in this group.";
+  const raw = String((err && (err.body || err.message)) || "").slice(0, 120);
+  return raw || "Telegram said no.";
+}
+
+function titleFromArgs(args) {
+  let rest = String(args || "").trim();
+  const first = (rest.split(/\s+/)[0] || "").replace(/^@/, "");
+  if (/^\d{4,}$/.test(first) || rest.startsWith("@")) rest = rest.split(/\s+/).slice(1).join(" ");
+  return rest.trim().slice(0, 16);
+}
+
+async function promoteCommand(message, env, args) {
+  const chatId = message.chat.id;
+  const user = await findTarget(message, env, chatId);
+  if (!user) {
+    await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
+    return;
+  }
+  const title = titleFromArgs(args);
+  try {
+    await tg.promoteChatMember(env, chatId, user.id, PROMOTE_RIGHTS);
+  } catch (err) {
+    await tg.sendMessage(env, chatId, `Could not promote: ${rightsHint(err)}`, replyParams(message));
+    return;
+  }
+  if (title) {
+    try {
+      await tg.setChatAdministratorCustomTitle(env, chatId, user.id, title);
+    } catch (err) {
+      await tg.sendMessage(env, chatId, `Admin, but the title did not stick: ${rightsHint(err)}`, replyParams(message));
+      return;
+    }
+  }
+  await tg.sendMessage(env, chatId, title ? `${displayName(user)} is admin, titled "${title}".` : `${displayName(user)} is admin.`, replyParams(message));
+}
+
+async function demoteCommand(message, env) {
+  const chatId = message.chat.id;
+  const user = await findTarget(message, env, chatId);
+  if (!user) {
+    await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
+    return;
+  }
+  try {
+    await tg.demoteChatMember(env, chatId, user.id);
+  } catch (err) {
+    await tg.sendMessage(env, chatId, `Could not demote: ${rightsHint(err)}`, replyParams(message));
+    return;
+  }
+  await tg.sendMessage(env, chatId, `${displayName(user)} is a regular member again.`, replyParams(message));
+}
+
+async function replyCommand(message, env, args) {
+  const chatId = message.chat.id;
+  const raw = String(args || "").trim();
+  const match = raw.match(/^(\S+)\s+([\s\S]+)$/);
+  if (!match) {
+    await tg.sendMessage(env, chatId, "Use: reply <message id or t.me link> <text>", replyParams(message));
+    return;
+  }
+  const target = match[1];
+  const body = match[2];
+  let messageId = 0;
+  if (/^\d+$/.test(target)) {
+    messageId = Number(target);
+  } else {
+    const link = target.match(/t\.me\/(?:c\/)?([A-Za-z0-9_-]+)?\/?(\d+)/i);
+    if (!link) {
+      await tg.sendMessage(env, chatId, "That is not a message id or a t.me link.", replyParams(message));
+      return;
+    }
+    const where = link[1] || "";
+    messageId = Number(link[2]);
+    const sameChat = /^\d+$/.test(where) && `-100${where}` === String(chatId);
+    if (!sameChat) {
+      await tg.sendMessage(env, chatId, "That link is from another chat. I can only reply inside this one.", replyParams(message));
+      return;
+    }
+  }
+  try {
+    await tg.sendMessage(env, chatId, body.slice(0, 4000), {
+      reply_parameters: { message_id: messageId, allow_sending_without_reply: false },
+    });
+  } catch (err) {
+    await tg.sendMessage(env, chatId, `Could not reply to that message: ${rightsHint(err)}`, replyParams(message));
+  }
+}
+
+async function captchaCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const value = String(args || "").trim().toLowerCase();
+  const on = Boolean(settings.captcha && settings.captcha.enabled);
+  if (value !== "on" && value !== "off") {
+    await tg.sendMessage(env, chatId, `Captcha: ${on ? "on" : "off"}\nUse: captcha on | captcha off`, replyParams(message));
+    return;
+  }
+  await saveSettings(env, chatId, { captcha: { enabled: value === "on", offByDefault: true } });
+  await tg.sendMessage(
+    env,
+    chatId,
+    value === "on" ? "Captcha on. New members tap to stay." : "Captcha off. Everyone who joins stays.",
+    replyParams(message)
+  );
+}
+
+async function afkCommand(message, env, args) {
+  const chatId = message.chat.id;
+  const user = message.from || {};
+  const reason = String(args || "").trim();
+  if (/^off$/i.test(reason)) {
+    await storeDel(env, afkKey(chatId, user.id));
+    await tg.sendMessage(env, chatId, "Welcome back. I'll stop telling people you're away.", replyParams(message));
+    return;
+  }
+  await storePut(
+    env,
+    afkKey(chatId, user.id),
+    { reason: reason.slice(0, 120), name: displayName(user), username: user.username || "", at: Date.now() },
+    7 * 86400
+  );
+  await tg.sendMessage(
+    env,
+    chatId,
+    reason
+      ? `Noted: away (${escapeHtml(reason)}). I'll tell anyone who pings you, and forget it the moment you talk.`
+      : "Noted: away. I'll tell anyone who pings you, and forget it the moment you talk.",
+    { parse_mode: "HTML", ...replyParams(message) }
+  );
+}
+
+async function clearAfkIfBack(env, chatId, userId) {
+  if (!env || !env.STATE) return;
+  const existing = await storeGet(env, afkKey(chatId, userId));
+  if (existing) await storeDel(env, afkKey(chatId, userId));
+}
+
+async function maybeAfkNotice(message, env, text) {
+  if (!env || !env.STATE) return;
+  const chatId = message.chat.id;
+  const lower = String(text || "").toLowerCase();
+  const replyTarget = message.reply_to_message && message.reply_to_message.from ? String(message.reply_to_message.from.id) : "";
+  if (!replyTarget && !lower.includes("@")) return;
+  const keys = await kvList(env, `afk:${chatId}:`);
+  if (!keys.length) return;
+  const seen = new Set();
+  for (const key of keys) {
+    const userId = key.slice(`afk:${chatId}:`.length);
+    const record = await storeGet(env, key);
+    if (!record) continue;
+    const handle = String(record.username || "").toLowerCase();
+    const mentioned = replyTarget === userId || (handle && lower.includes(`@${handle}`));
+    if (!mentioned || seen.has(userId)) continue;
+    seen.add(userId);
+    await tg
+      .sendMessage(env, chatId, `${escapeHtml(record.name || "That member")} is away${record.reason ? `: ${escapeHtml(record.reason)}` : ""}.`, {
+        parse_mode: "HTML",
+        reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },
+      })
+      .catch(() => {});
+  }
+}
+
+async function dropServiceMessage(message, env) {
+  const chatId = message.chat.id;
+  const settings = await getSettings(env, chatId).catch(() => null);
+  if (!settings || !settings.serviceDelete || !settings.serviceDelete.enabled) return;
+  await tg.deleteMessage(env, chatId, message.message_id).catch(() => {});
+}
+
+async function muteCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const user = await findTarget(message, env, chatId);
+  if (!user) {
+    await tg.sendMessage(env, chatId, "Reply to the member's message, or type their id after the command.", replyParams(message));
+    return;
+  }
+  const raw = String(args || "");
+  const match = raw.match(/(\d+)\s*(m|min|h|d)\b/i);
+  let minutes = Number(settings.escalation.muteMinutes) || 60;
+  if (match) {
+    const amount = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    minutes = unit === "h" ? amount * 60 : unit === "d" ? amount * 1440 : amount;
+  }
+  if (!minutes || minutes < 1) minutes = 60;
+  const reason = raw
+    .replace(/(\d+)\s*(m|min|h|d)\b/i, "")
+    .replace(/\d{4,}/g, "")
+    .replace(/@[A-Za-z0-9_]+/g, "")
+    .trim();
+  const until = Math.floor(Date.now() / 1000) + minutes * 60;
+  try {
+    await tg.restrictChatMember(env, chatId, user.id, null, until);
+    await storePut(
+      env,
+      `mute:${chatId}:${user.id}`,
+      { until, reason: reason.slice(0, 120), name: displayName(user), by: displayName(message.from || {}) },
+      Math.max(120, minutes * 60 + 600)
+    );
+    await tg.sendMessage(
+      env,
+      chatId,
+      `${escapeHtml(displayName(user))} muted for ${minutes} minutes${reason ? ` - ${escapeHtml(reason)}` : ""}. I'll lift it myself when the clock runs out.`,
+      { parse_mode: "HTML", ...replyParams(message) }
+    );
+  } catch {
+    await warnRights(env, chatId);
+  }
+}
+
+async function runMuteSweep(env) {
+  const keys = await kvList(env, "mute:");
+  if (!keys.length) return;
+  const now = Math.floor(Date.now() / 1000);
+  for (const key of keys) {
+    const record = await storeGet(env, key);
+    if (!record) continue;
+    if (Number(record.until || 0) > now) continue;
+    const parts = key.split(":");
+    const chatId = parts[1];
+    const userId = parts[2];
+    try {
+      await tg.unrestrictChatMember(env, chatId, userId);
+    } catch {
+      /* the member may have left */
+    }
+    await storeDel(env, key);
+    await tg.sendMessage(env, chatId, `${escapeHtml(record.name || "That member")} is unmuted. The clock did the hard work.`, {
+      parse_mode: "HTML",
+    }).catch(() => {});
+  }
+}
+
+async function mutesCommand(message, env) {
+  const chatId = message.chat.id;
+  const keys = await kvList(env, `mute:${chatId}:`);
+  if (!keys.length) {
+    await tg.sendMessage(env, chatId, "Nobody is muted right now.", replyParams(message));
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const lines = [];
+  for (const key of keys) {
+    const record = await storeGet(env, key);
+    if (!record) continue;
+    const left = Math.max(0, Math.round((Number(record.until || 0) - now) / 60));
+    lines.push(`- ${record.name || key.split(":")[2]}: ${left} min left${record.reason ? ` (${record.reason})` : ""}`);
+  }
+  await tg.sendMessage(env, chatId, `<b>Muted now</b>\n${escapeHtml(lines.join("\n") || "nobody")}`, {
+    parse_mode: "HTML",
+    ...replyParams(message),
+  });
+}
+
+async function bansCommand(message, env) {
+  const chatId = message.chat.id;
+  const keys = await kvList(env, `ban:${chatId}:`);
+  if (!keys.length) {
+    await tg.sendMessage(env, chatId, "No bans recorded. Either the group is peaceful or they left before I noticed.", replyParams(message));
+    return;
+  }
+  const lines = [];
+  for (const key of keys.slice(-30)) {
+    const record = await storeGet(env, key);
+    if (!record) continue;
+    const when = record.at ? new Date(record.at).toISOString().slice(0, 10) : "unknown";
+    lines.push(`- ${record.name || key.split(":")[2]} (${when})${record.reason ? ` - ${record.reason}` : ""}`);
+  }
+  await tg.sendMessage(env, chatId, `<b>Bans I recorded</b>\n${escapeHtml(lines.join("\n"))}`, {
+    parse_mode: "HTML",
+    ...replyParams(message),
+  });
+}
+
+async function purgeCommand(message, env, args) {
+  const chatId = message.chat.id;
+  const target = message.reply_to_message && message.reply_to_message.from;
+  const match = String(args || "").match(/^user\s+(\d+)$/i);
+  if (!target || !match) {
+    await tg.sendMessage(env, chatId, "Reply to the member's message and write: purge user 20", replyParams(message));
+    return;
+  }
+  const count = Math.min(100, Math.max(1, Number(match[1])));
+  await tg.sendMessage(
+    env,
+    chatId,
+    `Delete the last ${count} messages from ${escapeHtml(displayName(target))}? Telegram will refuse anything older than 48 hours.`,
+    {
+      parse_mode: "HTML",
+      reply_markup: {
+        inline_keyboard: [[{ text: `Yes, purge ${count}`, callback_data: `pr:${target.id}:${count}` }, { text: "Cancel", callback_data: "pr:no" }]],
+      },
+    }
+  );
+}
+
+async function dashboardCommand(message, env, settings) {
+  const chatId = message.chat.id;
+  let members = "unknown";
+  try {
+    members = String(await tg.getChatMemberCount(env, chatId));
+  } catch {
+    members = "unknown";
+  }
+  const log = await readLog(env, chatId, 500);
+  const dayStart = new Date();
+  dayStart.setHours(0, 0, 0, 0);
+  const today = log.filter((entry) => Number(entry.ts) >= dayStart.getTime());
+  const counts = new Map();
+  for (const entry of today) {
+    const key = entry.name || String(entry.userId);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+  let joins = 0;
+  try {
+    for (const key of await kvList(env, `join:${chatId}:`)) joins += Number((await env.STATE.get(key)) || 0);
+  } catch {
+    joins = 0;
+  }
+  const reports = Number((await storeGet(env, `reports:${chatId}`)) || 0);
+  const active = [];
+  if (settings.welcome.enabled) active.push("welcome");
+  if (settings.antilink.enabled) active.push("anti-link");
+  if (settings.antispam.enabled) active.push(`anti-spam${settings.antispam.ai === false ? "" : " + AI check"}`);
+  if (settings.anticaps.enabled) active.push("anti-caps");
+  if (settings.antiforward.enabled !== false) active.push("anti-forward");
+  if (settings.raid.enabled !== false) active.push(`anti-raid ${settings.raid.threshold || 20}/min`);
+  if (settings.captcha.enabled) active.push("captcha");
+  if ((settings.feed.channels || []).length) active.push(`feed x${settings.feed.channels.length}`);
+  if (settings.digest.enabled) active.push(`digest ${settings.digest.time}`);
+  if (settings.voice.enabled) active.push("transcription");
+  if (settings.tts.enabled) active.push("voice replies");
+  if ((settings.filters.items || []).length) active.push(`${settings.filters.items.length} auto-replies`);
+  if ((settings.notes.items || []).length) active.push(`${settings.notes.items.length} notes`);
+  if (settings.raid.locked) active.push("LOCKED");
+  const lines = [
+    "<b>Dashboard</b>",
+    `Members: ${members}`,
+    `Messages today: ${today.length}`,
+    `New members this week: ${joins}`,
+    `Reports today: ${reports}`,
+    "",
+    "<b>Top posters today</b>",
+    ...(top.length ? top.map(([name, n], i) => `${i + 1}. ${escapeHtml(name)} - ${n}`) : ["no messages yet"]),
+    "",
+    `<b>On now</b>: ${escapeHtml(active.join(", ") || "nothing")}`,
+  ];
+  await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+}
+
+async function settingsExport(message, env, settings) {
+  const chatId = message.chat.id;
+  const body = JSON.stringify(settings);
+  await tg.sendMessage(env, chatId, `<b>Settings export</b>\n<pre>${escapeHtml(body)}</pre>`, {
+    parse_mode: "HTML",
+    ...replyParams(message),
+  });
+}
+
+async function settingsImport(message, env, args) {
+  const chatId = message.chat.id;
+  const raw = String(args || "").replace(/^import\s*/i, "").trim();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    await tg.sendMessage(env, chatId, "Send the JSON from settings export, right after the word import.", replyParams(message));
+    return;
+  }
+  const clean = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) clean[key] = value;
+  }
+  if (!Object.keys(clean).length) {
+    await tg.sendMessage(env, chatId, "Nothing in that JSON looks like a group setting. Try an export from a group that works.", replyParams(message));
+    return;
+  }
+  await saveSettings(env, chatId, clean);
+  await tg.sendMessage(env, chatId, `Imported: ${Object.keys(clean).join(", ")}. Check /settings before you trust it.`, replyParams(message));
+}
+
+async function toggleCommand(message, env, args, settings, section, label) {
+  const chatId = message.chat.id;
+  const value = String(args || "").trim().toLowerCase();
+  const current =
+    section === "rulesGate" ? Boolean(settings.rules && settings.rules.gate) : Boolean(settings[section] && settings[section].enabled);
+  if (value !== "on" && value !== "off") {
+    await tg.sendMessage(env, chatId, `${label}: ${current ? "on" : "off"}\nSwitch it with on or off.`, replyParams(message));
+    return;
+  }
+  const enabled = value === "on";
+  if (section === "rulesGate") {
+    if (enabled && !(settings.rules && settings.rules.text)) {
+      await tg.sendMessage(env, chatId, "Write the rules first with setrules, then switch the gate on.", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { rules: { gate: enabled } });
+  } else {
+    await saveSettings(env, chatId, { [section]: { enabled } });
+  }
+  await tg.sendMessage(env, chatId, `${label}: ${enabled ? "on" : "off"}.`, replyParams(message));
+}
+
+// --- Astraea's voice ---------------------------------------------------------
+
+let voiceBubbleWorks = null;
+
+async function sendTts(env, chatId, text, options = {}) {
+  if (!ttsAvailable(env)) return false;
+  const caption = options.caption;
+  if (voiceBubbleWorks !== false) {
+    try {
+      const audio = await synthesize(env, { text, format: "voice", speaker: options.speaker });
+      await tg.sendVoice(env, chatId, audio.bytes, {
+        filename: "astraea.ogg",
+        mimeType: "audio/ogg",
+        caption,
+        replyTo: options.replyTo,
+      });
+      voiceBubbleWorks = true;
+      console.log(`tts ${audio.model} -> voice (${audio.bytes.length} bytes)`);
+      return "voice";
+    } catch (err) {
+      voiceBubbleWorks = false;
+      console.error("sendVoice refused the audio", String((err && err.body) || (err && err.message) || "").slice(0, 160));
+    }
+  }
+  try {
+    const audio = await synthesize(env, { text, format: "audio", speaker: options.speaker });
+    await tg.sendAudio(env, chatId, audio.bytes, {
+      filename: "astraea.mp3",
+      mimeType: "audio/mpeg",
+      title: "Astraea",
+      caption,
+      replyTo: options.replyTo,
+    });
+    console.log(`tts ${audio.model} -> audio (${audio.bytes.length} bytes)`);
+    return "audio";
+  } catch (err) {
+    console.error("tts send failed", String((err && err.body) || (err && err.message) || "").slice(0, 160));
+    return false;
+  }
+}
+
+async function ttsCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const parts = String(args || "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "").toLowerCase();
+  const value = (parts[1] || "").toLowerCase();
+
+  if (sub === "on" || sub === "off") {
+    await saveSettings(env, chatId, { tts: { enabled: sub === "on" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      sub === "on" ? "Voice on. Try: say good morning, everyone." : "Voice off. I'll go back to typing.",
+      replyParams(message)
+    );
+    return;
+  }
+  if (sub === "voice" || sub === "speaker") {
+    const name = (parts[1] || "").toLowerCase();
+    if (!name) {
+      await tg.sendMessage(
+        env,
+        chatId,
+        `Voice: ${(settings.tts && settings.tts.voice) || "default"}\nUse: tts voice asteria (or cora, helena, vesta, juno, aurora, iris, selena, ophelia)`,
+        replyParams(message)
+      );
+      return;
+    }
+    if (!/^[a-z]{3,20}$/.test(name)) {
+      await tg.sendMessage(env, chatId, "That is not a voice name. Try: tts voice cora", replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { tts: { voice: name } });
+    await tg.sendMessage(env, chatId, `Voice set to ${name}. Say something and hear it.`, replyParams(message));
+    return;
+  }
+  if (sub === "auto") {
+    if (value !== "on" && value !== "off") {
+      await tg.sendMessage(env, chatId, `Scheduled announcements as audio: ${settings.tts.auto ? "on" : "off"}\nUse: tts auto on|off`, replyParams(message));
+      return;
+    }
+    await saveSettings(env, chatId, { tts: { auto: value === "on" } });
+    await tg.sendMessage(
+      env,
+      chatId,
+      value === "on" ? "Scheduled announcements will also go out as audio." : "Scheduled announcements stay text only.",
+      replyParams(message)
+    );
+    return;
+  }
+  const ann = settings.voiceAnnounce || {};
+  await tg.sendMessage(
+    env,
+    chatId,
+    [
+      `Text to speech: ${settings.tts.enabled ? "on" : "off"}`,
+      `Announcements as audio: ${settings.tts.auto ? "on" : "off"}`,
+      `Recurring voice note: ${ann.time ? `${ann.time} UTC - ${ann.text.slice(0, 60)}` : "none"}`,
+      `Route: Cloudflare Workers AI ${ttsAvailable(env) ? "(bound)" : "(not bound)"}`,
+      "",
+      "tts on | tts off | tts auto on|off | say text | voice every 09:00 text | voice every off",
+    ].join("\n"),
+    replyParams(message)
+  );
+}
+
+async function sayCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const text = String(args || "").trim();
+  if (!text) {
+    await tg.sendMessage(env, chatId, "Say what? Try: say good morning, everyone.", replyParams(message));
+    return;
+  }
+  if (!settings.tts.enabled) {
+    await tg.sendMessage(env, chatId, "My voice is switched off here. Admins: tts on", replyParams(message));
+    return;
+  }
+  const wait = cooling(`say:${chatId}`, 5000);
+  if (wait) {
+    await tg.sendMessage(env, chatId, `One at a time - give me ${wait}s.`, replyParams(message));
+    return;
+  }
+  const mode = await sendTts(env, chatId, text.slice(0, 500), { replyTo: message.message_id, speaker: settings.tts.voice });
+  if (!mode) {
+    await tg.sendMessage(
+      env,
+      chatId,
+      "My voice box is not cooperating: the Workers AI binding is missing or the model said no. The text still works.",
+      replyParams(message)
+    );
+  }
+}
+
+async function notifyCommand(message, env, args, isGroup) {
+  const chatId = message.chat.id;
+  const user = message.from || {};
+  if (isGroup) {
+    await tg.sendMessage(env, chatId, "Voice DMs are switched on from our private chat: open me there and send notify on.", replyParams(message));
+    return;
+  }
+  const value = String(args || "").trim().toLowerCase();
+  if (value === "on") {
+    await storePut(env, `notify:${chatId}`, { at: Date.now(), name: displayName(user) });
+    await tg.sendMessage(env, chatId, "Voice DMs on. I'll only send announcements, and notify off stops them for good.");
+    return;
+  }
+  if (value === "off") {
+    await storeDel(env, `notify:${chatId}`);
+    await tg.sendMessage(env, chatId, "Voice DMs off. Quiet from me.");
+    return;
+  }
+  const record = await storeGet(env, `notify:${chatId}`);
+  await tg.sendMessage(env, chatId, `Voice DMs are ${record ? "on" : "off"}.\nnotify on | notify off`);
+}
+
+async function dmVoice(env, bytes, caption, budget) {
+  if (budget <= 0) return 0;
+  const keys = await kvList(env, "notify:");
+  let sent = 0;
+  for (const key of keys) {
+    if (sent >= budget) break;
+    const chatId = key.slice("notify:".length);
+    try {
+      await tg.sendAudio(env, chatId, bytes, {
+        filename: "astraea.mp3",
+        mimeType: "audio/mpeg",
+        title: "Astraea",
+        caption: String(caption || "").slice(0, 200),
+      });
+      sent += 1;
+    } catch (err) {
+      const detail = String((err && err.body) || (err && err.message) || "");
+      if (/blocked|kicked|chat not found|deactivated|not a member|chat_id is empty/i.test(detail)) await storeDel(env, key);
+    }
+    await sleep(60);
+  }
+  return budget - sent;
+}
+
+async function runVoiceAnnouncements(env) {
+  const keys = await kvList(env, "g:");
+  if (!keys.length) return;
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const hhmm = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
+  let dmBudget = 25;
+  for (const key of keys) {
+    const chatId = key.slice(2);
+    const settings = await getSettings(env, chatId).catch(() => null);
+    const ann = settings && settings.voiceAnnounce;
+    if (!ann || !ann.time || !ann.text || ann.time !== hhmm || ann.lastRun === today) continue;
+    if (!settings.tts || !settings.tts.enabled) continue;
+    const spoken = await sendTts(env, chatId, ann.text, { caption: ann.text.slice(0, 200), speaker: settings.tts.voice });
+    if (spoken) {
+      try {
+        const mp3 = await synthesize(env, { text: ann.text, format: "audio" });
+        dmBudget = await dmVoice(env, mp3.bytes, ann.text, dmBudget);
+      } catch (err) {
+        console.error("voice announcement dm tts failed", String((err && err.message) || err).slice(0, 140));
+      }
+    }
+    await saveSettings(env, chatId, { voiceAnnounce: { lastRun: today } });
+  }
+}
+
 async function onCommand(message, env, text) {
   const chatId = message.chat.id;
   const parsed = parseCommand(text);
@@ -1403,16 +3364,24 @@ async function onCommand(message, env, text) {
   }
 
   if (name === "summary") {
-    if (!(await requireAdmin(message, env))) {
-      await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+    const asked = Number((String(args || "").match(/\d+/) || [])[0] || 0);
+    const admin = await requireAdmin(message, env);
+    if (!asked && !admin) {
+      await tg.sendMessage(
+        env,
+        chatId,
+        "A full summary is for admins. Any member can ask for the last N messages: summary 20",
+        replyParams(message)
+      );
       return;
     }
+    const count = asked ? Math.min(200, Math.max(3, asked)) : 100;
     const wait = cooling(`summary:${chatId}`, 60000);
     if (wait) {
       await tg.sendMessage(env, chatId, `A summary was just made. Wait ${wait}s.`, replyParams(message));
       return;
     }
-    const entries = await readLog(env, chatId, 100);
+    const entries = await readLog(env, chatId, count);
     if (entries.length < 3) {
       await tg.sendMessage(env, chatId, "Not enough messages to summarize yet.", replyParams(message));
       return;
@@ -1424,6 +3393,26 @@ async function onCommand(message, env, text) {
     if (result) {
       await tg.sendMessage(env, chatId, `Summary of the last ${entries.length} messages:\n\n${result.text}`, replyParams(message)).catch(() => {});
     }
+    return;
+  }
+
+  if (name === "transcribe") {
+    await transcribeCommand(message, env, isGroup);
+    return;
+  }
+
+  if (name === "note" || name === "notes") {
+    await noteCommand(message, env, args, isGroup);
+    return;
+  }
+
+  if (name === "afk") {
+    await afkCommand(message, env, args);
+    return;
+  }
+
+  if (name === "notify") {
+    await notifyCommand(message, env, args, isGroup);
     return;
   }
 
@@ -1464,6 +3453,27 @@ async function onCommand(message, env, text) {
     "slowmode",
     "logs",
     "poll",
+    "feed",
+    "filter",
+    "role",
+    "anticaps",
+    "raid",
+    "digest",
+    "voice",
+    "aimod",
+    "antiforward",
+    "servicemsgs",
+    "rulesgate",
+    "mutes",
+    "bans",
+    "purge",
+    "dashboard",
+    "tts",
+    "say",
+    "captcha",
+    "promote",
+    "demote",
+    "reply",
   ]);
   if (name === "daily") {
     return dailyCommand(message, env, chatId);
@@ -1555,7 +3565,7 @@ async function onCommand(message, env, text) {
   }
 
   if (!adminCommands.has(name)) {
-    await tg.sendMessage(env, chatId, "Unknown command. Type /help.", replyParams(message));
+    await tg.sendMessage(env, chatId, "No idea what that one means. /help has the list, and it is shorter than it looks.", replyParams(message));
     return;
   }
   if (!isGroup) {
@@ -1570,6 +3580,90 @@ async function onCommand(message, env, text) {
   const settings = await getSettings(env, chatId);
 
   switch (name) {
+    case "feed": {
+      await feedCommand(message, env, args, settings);
+      return;
+    }
+    case "filter": {
+      await filterCommand(message, env, args, settings);
+      return;
+    }
+    case "role": {
+      await roleCommand(message, env, args, settings);
+      return;
+    }
+    case "anticaps": {
+      await anticapsCommand(message, env, args, settings);
+      return;
+    }
+    case "raid": {
+      await raidCommand(message, env, args, settings);
+      return;
+    }
+    case "digest": {
+      await digestCommand(message, env, args, settings);
+      return;
+    }
+    case "voice": {
+      await voiceCommand(message, env, args, settings);
+      return;
+    }
+    case "aimod": {
+      await aimodCommand(message, env, args, settings);
+      return;
+    }
+    case "antiforward": {
+      await toggleCommand(message, env, args, settings, "antiforward", "Anti-forward");
+      return;
+    }
+    case "servicemsgs": {
+      await toggleCommand(message, env, args, settings, "serviceDelete", "Deleting join, leave and pin notices");
+      return;
+    }
+    case "rulesgate": {
+      await toggleCommand(message, env, args, settings, "rulesGate", "Rules before the captcha clears");
+      return;
+    }
+    case "mutes": {
+      await mutesCommand(message, env);
+      return;
+    }
+    case "bans": {
+      await bansCommand(message, env);
+      return;
+    }
+    case "purge": {
+      await purgeCommand(message, env, args);
+      return;
+    }
+    case "dashboard": {
+      await dashboardCommand(message, env, settings);
+      return;
+    }
+    case "promote": {
+      await promoteCommand(message, env, args);
+      return;
+    }
+    case "demote": {
+      await demoteCommand(message, env);
+      return;
+    }
+    case "reply": {
+      await replyCommand(message, env, args);
+      return;
+    }
+    case "captcha": {
+      await captchaCommand(message, env, args, settings);
+      return;
+    }
+    case "tts": {
+      await ttsCommand(message, env, args, settings);
+      return;
+    }
+    case "say": {
+      await sayCommand(message, env, args, settings);
+      return;
+    }
     case "challenge": {
       await challengeCommand(message, env, args, settings);
       return;
@@ -1609,6 +3703,7 @@ async function onCommand(message, env, text) {
             can_add_web_page_previews: true, can_invite_users: true,
           },
         });
+        await saveSettings(env, chatId, { raid: { locked: false } });
         await tg.sendMessage(env, chatId, "Group unlocked.", replyParams(message));
       } catch {
         await warnRights(env, chatId);
@@ -1650,7 +3745,41 @@ async function onCommand(message, env, text) {
       }
       return;
     }
+    case "setrules": {
+      const text = String(args || "").trim();
+      const current = await getSettings(env, chatId);
+      if (!text) {
+        const existing = current.rules && current.rules.text;
+        await tg.sendMessage(
+          env,
+          chatId,
+          existing
+            ? `<b>Group rules</b>\n${escapeHtml(existing)}\n\nChange them with: setrules followed by the new text.`
+            : "Usage: setrules 1. Be kind. 2. No spam. (900 characters max)",
+          { parse_mode: "HTML", ...replyParams(message) }
+        );
+        return;
+      }
+      await saveSettings(env, chatId, { rules: { text: text.slice(0, 900) } });
+      await tg.sendMessage(
+        env,
+        chatId,
+        current.rules && current.rules.gate
+          ? "Rules saved. New members will see them in the welcome before the captcha clears."
+          : "Rules saved. Members read them with rules; rulesgate on puts them in the welcome.",
+        replyParams(message)
+      );
+      return;
+    }
     case "settings": {
+      if (/^export\b/i.test(args)) {
+        await settingsExport(message, env, settings);
+        return;
+      }
+      if (/^import\b/i.test(args)) {
+        await settingsImport(message, env, args);
+        return;
+      }
       await tg.sendMessage(env, chatId, settingsText(settings), {
         parse_mode: "HTML",
         ...replyParams(message),
@@ -1804,12 +3933,34 @@ async function onCommand(message, env, text) {
       return;
     }
     case "warn": {
-      const user = targetUser(message);
+      if (/^expiry\b/i.test(args)) {
+        const days = Number((args.match(/(\d+)/) || [])[1] || 0);
+        if (!Number.isInteger(days) || days < 0 || days > 365) {
+          await tg.sendMessage(env, chatId, "Usage: warn expiry 7 (days, or 0 to keep warnings forever)", replyParams(message));
+          return;
+        }
+        await saveSettings(env, chatId, { escalation: { expireDays: days } });
+        await tg.sendMessage(
+          env,
+          chatId,
+          days
+            ? `Warnings now expire after ${days} days. Old ones stop counting on their own.`
+            : "Warnings no longer expire. They pile up until someone clears them.",
+          replyParams(message)
+        );
+        return;
+      }
+      const user = await findTarget(message, env, chatId);
       if (!user) {
         await tg.sendMessage(env, chatId, "Reply to the member's message or type /warn followed by their id.", replyParams(message));
         return;
       }
-      const strikes = await addStrike(env, chatId, user.id);
+      const why = String(args || "")
+        .replace(/^\d{5,}\s*/, "")
+        .replace(/@[A-Za-z0-9_]+/g, "")
+        .trim()
+        .slice(0, 120);
+      const strikes = await addStrike(env, chatId, user.id, why, Number(settings.escalation.expireDays) || 0);
       const decision = escalationFor(strikes, settings.escalation);
       await tg
         .sendMessage(env, chatId, `${mention(user)} warning ${strikes}. ${decision.text}`, { parse_mode: "HTML" })
@@ -1817,19 +3968,34 @@ async function onCommand(message, env, text) {
       return;
     }
     case "warns": {
-      const user = targetUser(message);
+      const user = await findTarget(message, env, chatId);
       if (!user) {
-        await tg.sendMessage(env, chatId, "Reply to the member's message.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
         return;
       }
-      const strikes = await getStrikes(env, chatId, user.id);
-      await tg.sendMessage(env, chatId, `${displayName(user)}: ${strikes} strikes.`, replyParams(message));
+      const expireDays = Number(settings.escalation.expireDays) || 0;
+      const list = await getStrikeList(env, chatId, user.id, expireDays);
+      if (!list.length) {
+        await tg.sendMessage(env, chatId, `${displayName(user)}: clean sheet. Not a single warning.`, replyParams(message));
+        return;
+      }
+      const lines = list.map((item, i) => {
+        const when = item.at ? new Date(item.at).toISOString().slice(0, 16).replace("T", " ") : "unknown";
+        return `${i + 1}. ${when} UTC - ${item.reason || "no reason recorded"}`;
+      });
+      const tail = expireDays ? `\n\nWarnings expire after ${expireDays} days.` : "";
+      await tg.sendMessage(
+        env,
+        chatId,
+        `<b>${escapeHtml(displayName(user))}</b>: ${list.length} warning(s)\n${escapeHtml(lines.join("\n"))}${tail}`,
+        { parse_mode: "HTML", ...replyParams(message) }
+      );
       return;
     }
     case "resetwarns": {
-      const user = targetUser(message);
+      const user = await findTarget(message, env, chatId);
       if (!user) {
-        await tg.sendMessage(env, chatId, "Reply to the member's message.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
         return;
       }
       await clearStrikes(env, chatId, user.id);
@@ -1837,27 +4003,16 @@ async function onCommand(message, env, text) {
       return;
     }
     case "mute": {
-      const user = targetUser(message);
-      if (!user) {
-        await tg.sendMessage(env, chatId, "Reply to the member's message or type their id after the command.", replyParams(message));
-        return;
-      }
-      const minutes = Number(args.split(/\s+/).find((a) => /^\d+$/.test(a))) || Number(settings.escalation.muteMinutes) || 60;
-      const until = Math.floor(Date.now() / 1000) + minutes * 60;
-      try {
-        await tg.restrictChatMember(env, chatId, user.id, null, until);
-        await tg.sendMessage(env, chatId, `${displayName(user)} muted for ${minutes} minutes.`, replyParams(message));
-      } catch {
-        await warnRights(env, chatId);
-      }
+      await muteCommand(message, env, args, settings);
       return;
     }
     case "unmute": {
-      const user = targetUser(message);
+      const user = await findTarget(message, env, chatId);
       if (!user) {
-        await tg.sendMessage(env, chatId, "Reply to the member's message.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
         return;
       }
+      await storeDel(env, `mute:${chatId}:${user.id}`).catch(() => {});
       try {
         await tg.unrestrictChatMember(env, chatId, user.id);
         await tg.sendMessage(env, chatId, `${displayName(user)} unmuted.`, replyParams(message));
@@ -1867,13 +4022,18 @@ async function onCommand(message, env, text) {
       return;
     }
     case "ban": {
-      const user = targetUser(message);
+      const user = await findTarget(message, env, chatId);
       if (!user) {
-        await tg.sendMessage(env, chatId, "Reply to the member's message or type their id after the command.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
         return;
       }
       try {
         await tg.banChatMember(env, chatId, user.id);
+        await storePut(env, `ban:${chatId}:${user.id}`, {
+          at: Date.now(),
+          reason: String(args || "").replace(/^\d{5,}\s*/, "").slice(0, 120),
+          name: displayName(user),
+        });
         if (message.reply_to_message) await tg.deleteMessage(env, chatId, message.reply_to_message.message_id).catch(() => {});
         await tg.sendMessage(env, chatId, `${displayName(user)} banned.`, replyParams(message));
       } catch {
@@ -1882,11 +4042,12 @@ async function onCommand(message, env, text) {
       return;
     }
     case "unban": {
-      const user = targetUser(message);
+      const user = await findTarget(message, env, chatId);
       if (!user) {
-        await tg.sendMessage(env, chatId, "Type the member's id after the command.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
         return;
       }
+      await storeDel(env, `ban:${chatId}:${user.id}`).catch(() => {});
       try {
         await tg.unbanChatMember(env, chatId, user.id);
         await tg.sendMessage(env, chatId, `${displayName(user)} unbanned.`, replyParams(message));
@@ -1896,9 +4057,9 @@ async function onCommand(message, env, text) {
       return;
     }
     case "kick": {
-      const user = targetUser(message);
+      const user = await findTarget(message, env, chatId);
       if (!user) {
-        await tg.sendMessage(env, chatId, "Reply to the member's message or type their id after the command.", replyParams(message));
+        await tg.sendMessage(env, chatId, "Reply to the member, or give their id or @username.", replyParams(message));
         return;
       }
       try {
@@ -1952,6 +4113,15 @@ function settingsText(settings) {
     `Banned words: ${settings.antispam.bannedWords.length}`,
     `Ladder: warn -> mute after ${settings.escalation.muteAfter} -> ban after ${settings.escalation.banAfter} (mute ${settings.escalation.muteMinutes} minutes)`,
     `AI: ${settings.ai.enabled ? "on" : "off"} (${settings.ai.provider || "auto"})`,
+    `AI moderation: ${settings.antispam.ai === false ? "off" : "on"}`,
+    `Anti-caps: ${settings.anticaps.enabled ? "on" : "off"}`,
+    `Anti-raid: ${settings.raid.enabled === false ? "off" : "on"} (${settings.raid.threshold || 20} joins per minute)${settings.raid.locked ? " - LOCKED" : ""}`,
+    `Channel feed here: ${settings.feed.enabled ? "on" : "off"} (${(settings.feed.channels || []).length} channels)`,
+    `Daily digest: ${settings.digest.enabled ? `on at ${settings.digest.time} UTC` : "off"}`,
+    `Voice transcription: ${settings.voice.enabled ? "on" : "off"}`,
+    `Auto-replies: ${(settings.filters.items || []).length} - Notes: ${(settings.notes.items || []).length} - Roles: ${(settings.roles.items || []).length}`,
+    `Anti-forward: ${settings.antiforward.enabled === false ? "off" : "on"} - Service messages: ${settings.serviceDelete.enabled ? "deleted" : "kept"} - Rules gate: ${settings.rules.gate ? "on" : "off"}`,
+    `Voice: text to speech ${settings.tts.enabled ? "on" : "off"}${settings.tts.auto ? " (announcements too)" : ""}, warning expiry ${settings.escalation.expireDays ? `${settings.escalation.expireDays} days` : "never"}`,
   ].join("\n");
 }
 
@@ -1992,10 +4162,15 @@ async function reportToAdmins(message, env) {
       /* admin may not have started the bot */
     }
   }
+  const reportKey = `reports:${chatId}`;
+  const seenReports = Number((await storeGet(env, reportKey)) || 0) + 1;
+  await storePut(env, reportKey, seenReports, 86400);
   await tg.sendMessage(
     env,
     chatId,
-    sent ? "Report sent to the admins." : "I could not reach the admins privately. They need to start a chat with me first.",
+    sent
+      ? "Report sent to the admins. I have logged it."
+      : "I could not reach the admins privately. They need to start a chat with me first.",
     replyParams(message)
   );
 }
@@ -2104,6 +4279,10 @@ async function runSchedules(env) {
         await tg.sendMessage(env, chatId, item.text);
         item.lastRun = today;
         changed = true;
+        const settings2 = await getSettings(env, chatId).catch(() => null);
+        if (settings2 && settings2.tts && settings2.tts.enabled && settings2.tts.auto) {
+          await sendTts(env, chatId, item.text).catch(() => {});
+        }
       } catch {
         /* group may be gone */
       }
@@ -2446,6 +4625,8 @@ async function rankText(env, chatId, user) {
     xp = Number((await env.STATE.get(`xp:${chatId}:${user.id}`)) || 0);
     rep = Number((await env.STATE.get(`rep:${chatId}:${user.id}`)) || 0);
   }
+  const stored = await storeGet(env, `role:${chatId}:${user.id}`);
+  const role = stored && stored.role ? stored.role : "";
   const level = levelFor(xp);
   const next = xpForLevel(level + 1);
   const prev = xpForLevel(level);
@@ -2456,6 +4637,7 @@ async function rankText(env, chatId, user) {
     `Level ${level} - ${xp} XP`,
     `[${"=".repeat(filled)}${"-".repeat(10 - filled)}] ${pct}% to level ${level + 1}`,
     `Rep: ${rep}`,
+    ...(role ? [`Role: ${escapeHtml(role)}`] : []),
   ].join("\n");
 }
 
@@ -2469,7 +4651,11 @@ async function awardXp(env, chatId, user, settings) {
   if (now - last < cooldown) return;
   await env.STATE.put(coolKey, String(now), { expirationTtl: 86400 });
   const current = Number((await env.STATE.get(key)) || 0);
-  await env.STATE.put(key, String(current + Number(settings.xp.perMessage || 5)));
+  const gain = Number(settings.xp.perMessage || 5);
+  await env.STATE.put(key, String(current + gain));
+  const before = levelFor(current);
+  const after = levelFor(current + gain);
+  if (after > before) await grantRole(env, chatId, user, after, settings).catch(() => {});
 }
 
 async function giveRep(message, env) {
@@ -2577,7 +4763,7 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:", "rb:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:", "rb:", "pr:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -2839,6 +5025,39 @@ async function handleCallback(query, env) {
     if (env.STATE) await env.STATE.delete(`cap:${chatId}:${userId}`).catch(() => {});
     await tg.answerCallbackQuery(env, query.id, "Thanks, you are in.");
     if (messageId) await tg.deleteMessage(env, chatId, messageId).catch(() => {});
+    return;
+  }
+
+  if (data.startsWith("pr:")) {
+    const member = query.message.chat.type === "private" ? null : await getMember(env, chatId, userId, tg.getChatMember);
+    if (query.message.chat.type !== "private" && !isAdminMember(member)) {
+      await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
+      return;
+    }
+    if (data === "pr:no") {
+      await tg.answerCallbackQuery(env, query.id, "Cancelled.");
+      if (messageId) await tg.deleteMessage(env, chatId, messageId).catch(() => {});
+      return;
+    }
+    const parts = data.split(":");
+    const targetId = Number(parts[1]);
+    const count = Math.min(100, Math.max(1, Number(parts[2]) || 10));
+    const entries = await readLog(env, chatId, 200);
+    const ids = entries
+      .filter((entry) => String(entry.userId) === String(targetId) && entry.id)
+      .slice(-count)
+      .map((entry) => entry.id);
+    await tg.answerCallbackQuery(env, query.id, "Clearing.");
+    let removed = 0;
+    for (const id of ids) {
+      try {
+        await tg.deleteMessage(env, chatId, id);
+        removed += 1;
+      } catch {
+        /* too old or already gone */
+      }
+    }
+    await tg.sendMessage(env, chatId, `Purged ${removed} message(s). The rest were too old for me to touch.`).catch(() => {});
     return;
   }
 

@@ -292,6 +292,155 @@ async function compat(env, { messages, maxTokens }) {
   return { text, model: (json && json.model) || "custom" };
 }
 
+// Speech to text through Gemini's audio input. Used by the transcribe
+// command: the audio travels as inline data in the request body, so the bot
+// needs no file host and no extra service.
+const TRANSCRIBE_PROMPT = [
+  "Transcribe this voice message word for word in the language spoken.",
+  "Return only the transcript, without comments or speaker labels.",
+  "If there is no speech at all, return exactly: (no speech)",
+].join(" ");
+
+export async function transcribeAudio(env, { data, mimeType = "audio/ogg", maxTokens = 900 }) {
+  const key = env && env.GEMINI_API_KEY;
+  if (!key) throw new ProviderError("gemini", 0, "GEMINI_API_KEY not set", 0);
+  if (!data) throw new ProviderError("gemini", 0, "no audio", 0);
+
+  let last = null;
+  for (const model of GEMINI_MODELS) {
+    const res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": key },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: "user",
+              parts: [{ text: TRANSCRIBE_PROMPT }, { inlineData: { mimeType, data } }],
+            },
+          ],
+          generationConfig: {
+            maxOutputTokens: maxTokens,
+            temperature: 0,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        }),
+      },
+      60000
+    );
+    const { raw, json } = await readBody(res);
+    if (!res.ok) {
+      const err = new ProviderError(
+        "gemini",
+        res.status,
+        (json && json.error && json.error.message) || raw.slice(0, 200),
+        parseRetryAfter(res, json)
+      );
+      if (isMissingModel(res.status, json)) {
+        last = err;
+        continue;
+      }
+      throw err;
+    }
+    const candidate = json && json.candidates && json.candidates[0];
+    const text =
+      candidate && candidate.content && Array.isArray(candidate.content.parts)
+        ? candidate.content.parts.map((p) => (typeof p.text === "string" ? p.text : "")).join("").trim()
+        : "";
+    if (!text) {
+      last = new ProviderError("gemini", res.status, "empty transcript", 0);
+      continue;
+    }
+    return text;
+  }
+  throw last || new ProviderError("gemini", 0, "no usable Gemini model", 0);
+}
+
+// Text to speech through Cloudflare Workers AI, which runs inside the Worker
+// and needs no extra key. The models return MP3 audio, so the caller posts it
+// with sendAudio (Telegram only accepts OGG/OPUS in sendVoice).
+// Voice models on Workers AI. melotts was retired on 2026-11-20 (error 5028),
+// so the chain starts with its suggested replacement, aura-2-en, and falls back
+// to aura-1. Both answer with a ReadableStream of audio.
+const TTS_MODELS = ["@cf/deepgram/aura-2-en", "@cf/deepgram/aura-1"];
+const TTS_VOICE = "vesta"; // warm and unhurried; tts voice <name> overrides it per group
+
+export function ttsAvailable(env) {
+  return Boolean(env && env.AI && typeof env.AI.run === "function");
+}
+
+async function audioBytes(value) {
+  if (!value) return null;
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (typeof value === "string") return base64ToBytes(value);
+  if (typeof value.getReader === "function") return new Uint8Array(await new Response(value).arrayBuffer());
+  if (typeof ReadableStream !== "undefined" && value instanceof ReadableStream) {
+    return new Uint8Array(await new Response(value).arrayBuffer());
+  }
+  if (typeof value.arrayBuffer === "function") return new Uint8Array(await value.arrayBuffer());
+  if (value.byteLength) return new Uint8Array(value.buffer || value);
+  return null;
+}
+
+/**
+ * @param {"voice"|"audio"} format voice = ogg/opus for a Telegram voice bubble,
+ *   audio = mp3 for an audio file.
+ * @returns {Promise<{bytes: Uint8Array, model: string, mimeType: string}>}
+ */
+export async function synthesize(env, { text, format = "audio", speaker = TTS_VOICE }) {
+  if (!ttsAvailable(env)) throw new ProviderError("workers-ai", 0, "the AI binding is not configured", 0);
+  const prompt = String(text || "").slice(0, 1000).trim();
+  if (!prompt) throw new ProviderError("workers-ai", 0, "no text", 0);
+  const voice = format === "voice";
+  const mimeType = voice ? "audio/ogg" : "audio/mpeg";
+
+  let last = null;
+  for (const model of TTS_MODELS) {
+    try {
+      // aura answers with a binary body, not JSON, so ask for the raw response.
+      const out = await env.AI.run(
+        model,
+        {
+          text: prompt,
+          speaker,
+          encoding: voice ? "opus" : "mp3",
+          // mp3 takes no container; ogg is what Telegram wants for a voice bubble.
+          ...(voice ? { container: "ogg" } : {}),
+        },
+        { returnRawResponse: true }
+      );
+      const header = out && out.headers && typeof out.headers.get === "function" ? out.headers.get("content-type") : null;
+      let body = out;
+      if (
+        out &&
+        typeof out === "object" &&
+        !out.headers &&
+        typeof out.arrayBuffer !== "function" &&
+        typeof out.getReader !== "function"
+      ) {
+        body = out.audio || (out.result && out.result.audio) || out;
+      }
+      const bytes = await audioBytes(body);
+      if (bytes && bytes.length > 100) {
+        return { bytes, model, mimeType: header && header.startsWith("audio/") ? header.split(";")[0] : mimeType };
+      }
+      last = new ProviderError("workers-ai", 0, `${model} returned no audio`, 0);
+    } catch (err) {
+      last = err;
+    }
+  }
+  throw last || new ProviderError("workers-ai", 0, "no text-to-speech model answered", 0);
+}
+
+export function base64ToBytes(value) {
+  const binary = atob(String(value).replace(/^data:[^,]+,/, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 const RUNNERS = { groq, gemini, pollinations, llm7, compat };
 
 async function callProvider(name, env, payload) {

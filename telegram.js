@@ -185,10 +185,119 @@ export async function getChatAdministrators(env, chatId) {
   return api(env, "getChatAdministrators", { chat_id: chatId });
 }
 
+export async function promoteChatMember(env, chatId, userId, rights = {}) {
+  return api(env, "promoteChatMember", { chat_id: chatId, user_id: userId, ...rights });
+}
+
+export async function demoteChatMember(env, chatId, userId) {
+  return api(env, "promoteChatMember", {
+    chat_id: chatId,
+    user_id: userId,
+    is_anonymous: false,
+    can_manage_chat: false,
+    can_delete_messages: false,
+    can_manage_video_chats: false,
+    can_restrict_members: false,
+    can_promote_members: false,
+    can_change_info: false,
+    can_invite_users: false,
+    can_pin_messages: false,
+    can_manage_topics: false,
+  });
+}
+
+export async function setChatAdministratorCustomTitle(env, chatId, userId, title) {
+  return api(env, "setChatAdministratorCustomTitle", { chat_id: chatId, user_id: userId, custom_title: title });
+}
+
 export async function getChatMemberCount(env, chatId) {
   return api(env, "getChatMemberCount", { chat_id: chatId });
 }
 
 export async function getMe(env) {
   return api(env, "getMe", {});
+}
+
+// Audio uploads go through multipart form data. Telegram takes MP3 for
+// sendAudio and OGG/OPUS for sendVoice, so the caller picks the method.
+async function upload(env, method, chatId, bytes, { field, filename, mimeType, extra = {} }) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined || value === null || value === "") continue;
+    form.append(key, typeof value === "string" ? value : JSON.stringify(value));
+  }
+  form.append(field, new Blob([bytes], { type: mimeType }), filename);
+  const res = await fetch(`${apiBase(env)}/bot${botToken(env)}/${method}`, { method: "POST", body: form });
+  const raw = await res.text();
+  let data = null;
+  try {
+    data = raw ? JSON.parse(raw) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok || !data || data.ok === false) {
+    throw new TelegramError(method, res.status, raw.slice(0, 400));
+  }
+  return data.result;
+}
+
+export function sendAudio(env, chatId, bytes, options = {}) {
+  const { filename = "announcement.mp3", mimeType = "audio/mpeg", title, caption, replyTo } = options;
+  return upload(env, "sendAudio", chatId, bytes, {
+    field: "audio",
+    filename,
+    mimeType,
+    extra: {
+      title: title ? String(title).slice(0, 64) : "",
+      caption: caption ? String(caption).slice(0, 900) : "",
+      reply_parameters: replyTo ? { message_id: replyTo, allow_sending_without_reply: true } : undefined,
+    },
+  });
+}
+
+export function sendVoice(env, chatId, bytes, options = {}) {
+  const { filename = "voice.ogg", mimeType = "audio/ogg", caption, replyTo } = options;
+  return upload(env, "sendVoice", chatId, bytes, {
+    field: "voice",
+    filename,
+    mimeType,
+    extra: {
+      caption: caption ? String(caption).slice(0, 900) : "",
+      reply_parameters: replyTo ? { message_id: replyTo, allow_sending_without_reply: true } : undefined,
+    },
+  });
+}
+
+export async function getFile(env, fileId) {
+  return api(env, "getFile", { file_id: fileId });
+}
+
+// Where a file Telegram told us about can be downloaded from.
+export function fileUrl(env, filePath) {
+  return `${apiBase(env)}/file/bot${botToken(env)}/${filePath}`;
+}
+
+// A member's newest profile photo, as a file_id we can post. Null when they
+// hide their photos or Telegram says no; that is never an error.
+export async function newestProfilePhoto(env, userId) {
+  try {
+    const out = await api(env, "getUserProfilePhotos", { user_id: userId, limit: 1 });
+    const photo = out && out.photos && out.photos[0];
+    if (!photo || !photo.length) return null;
+    return photo[photo.length - 1].file_id;
+  } catch {
+    return null;
+  }
+}
+
+export async function sendPhoto(env, chatId, photo, { caption, parseMode = "HTML", replyTo, replyMarkup } = {}) {
+  return api(env, "sendPhoto", {
+    chat_id: chatId,
+    photo,
+    ...(caption ? { caption: String(caption).slice(0, 1024) } : {}),
+    ...(parseMode ? { parse_mode: parseMode } : {}),
+    ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
 }
