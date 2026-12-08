@@ -52,7 +52,7 @@ tells anyone and the group goes quiet. This folder adds the missing pieces:
 | Store | Free limits that matter | Notes |
 | --- | --- | --- |
 | Cloudflare KV over its REST API (`STATE_DRIVER=cfkv`) | 100,000 reads/day, 1,000 writes/day, 1,000 deletes/day, 1,000 lists/day, 1 GB | The Worker's own namespace. Nothing to migrate, nothing to keep in sync. Needs a Cloudflare API token with *Account → Workers KV Storage → Edit*. Reads inside a single Worker invocation are capped at 1,000. |
-| Private repo as a key/value store (`STATE_DRIVER=github`) | 5,000 authenticated API requests/hour, 100 MB per file | No new account and no new terms: the bot owner already has the account. Slower (one round trip per operation, and every write is a commit), so it is the option of last resort. |
+| Private repo as a key/value store (`STATE_DRIVER=github`) | 5,000 authenticated API requests/hour, 100 MB per file | No new account and no new terms: the bot owner already has the account. It has to be a **private** repo (the bot repo is public, so state must not live there), and the token needs Contents: Read and write on it. Slower (one round trip per operation, and every write is a commit), so it is the option of last resort. |
 | Shared directory (`STATE_DRIVER=file`) | none | Local tests, or a host with a real disk. |
 | Memory (`STATE_DRIVER=memory`) | none | Tests only. Loses everything on restart. |
 
@@ -135,6 +135,33 @@ update to whichever webhook URL is registered:
   is still there.
 
 The repository's own suite (`node local-test.mjs`) still passes unchanged.
+
+Also run by hand, against real infrastructure:
+
+- `failover/deno-entry.js` boots on Deno 2.9 (`deno run -A --unstable-cron`),
+  serves `/health`, accepts a webhook POST carrying the right
+  `x-telegram-bot-api-secret-token` (200) and rejects a wrong one (403), writes
+  to the shared store, and calls the real `api.telegram.org` (the reply to a
+  made-up chat id came back `400 chat not found`, which is the proof the request
+  left the process).
+- `githubDriver` against the real GitHub API: put, get, list and delete of an
+  Arabic value with a TTL, on a throwaway branch that was deleted afterwards.
+
+## Before this can go live
+
+Three things are needed, and none of them can be done from inside the code:
+
+1. **A second host account.** Deno Deploy's free plan needs a sign-in, and a
+   sign-in means accepting their terms on the bot owner's account.
+2. **A Cloudflare API token** (Account → Workers KV Storage → Edit) so the
+   second host can read and write the Worker's own namespace.
+3. **The webhook secret has to be rotated.** It is a Worker secret: it can be
+   written, never read back. A watchdog that calls `setWebhook` has to send the
+   same `secret_token` the primary checks, and leaving it out makes Telegram
+   stop sending the header, which makes the primary answer 403 to every update.
+   So the sequence is: set a new `TELEGRAM_WEBHOOK_SECRET` on the Worker, put the
+   same value on the second host and the watchdog, then `setWebhook` with it.
+   Skipping this is why the live webhook has not been moved yet.
 
 ## Residual risk, honestly
 

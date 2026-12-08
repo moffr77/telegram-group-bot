@@ -70,6 +70,32 @@ export function makeKv({ driver, cacheMs = READ_CACHE_MS, now = Date.now, onOp =
   };
 }
 
+
+// --- portable base64 (Deno, Node and Workers all have btoa/atob) -------------
+
+function b64encode(text) {
+  const bytes = new TextEncoder().encode(String(text));
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function b64decode(value) {
+  const binary = atob(String(value || "").replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function b64url(text) {
+  return b64encode(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromB64url(value) {
+  const padded = String(value).replace(/-/g, "+").replace(/_/g, "/");
+  return b64decode(padded + "=".repeat((4 - (padded.length % 4)) % 4));
+}
+
 // --- memory ------------------------------------------------------------------
 
 export function memoryDriver() {
@@ -110,7 +136,7 @@ export async function fileDriver(dir) {
   const fs = await import("node:fs/promises");
   const path = await import("node:path");
   await fs.mkdir(dir, { recursive: true }).catch(() => {});
-  const fileFor = (key) => path.join(dir, Buffer.from(key, "utf8").toString("base64url") + ".json");
+  const fileFor = (key) => path.join(dir, b64url(key) + ".json");
   return {
     async get(key) {
       try {
@@ -147,7 +173,7 @@ export async function fileDriver(dir) {
         try {
           const entry = JSON.parse(await fs.readFile(path.join(dir, name), "utf8"));
           if (entry.exp && Date.now() > entry.exp) continue;
-          const key = entry.key || Buffer.from(name.slice(0, -5), "base64url").toString("utf8");
+          const key = entry.key || fromB64url(name.slice(0, -5));
           if (key.startsWith(prefix)) keys.push(key);
         } catch {
           /* a half written file is not a key */
@@ -249,7 +275,7 @@ export function githubDriver({ owner, repo, token, branch = "main", prefix = "kv
     const res = await call(`${apiBase}/repos/${owner}/${repo}/contents/${filePath}?ref=${encodeURIComponent(branch)}`);
     if (res.status === 404) return null;
     if (res.status !== 200) throw new Error(`gh read ${filePath}: ${res.status} ${res.text.slice(0, 200)}`);
-    const content = Buffer.from(String(res.body.content || ""), "base64").toString("utf8");
+    const content = b64decode(res.body.content || "");
     return { sha: res.body.sha, content };
   }
 
@@ -274,7 +300,7 @@ export function githubDriver({ owner, repo, token, branch = "main", prefix = "kv
       const payload = JSON.stringify({ [GH_WRAP]: 1, value, exp: ttl ? Date.now() + ttl * 1000 : 0 });
       const body = {
         message: `kv: set ${key}`,
-        content: Buffer.from(payload, "utf8").toString("base64"),
+        content: b64encode(payload),
         branch,
       };
       if (existing) body.sha = existing.sha;
@@ -335,7 +361,7 @@ export function githubDriver({ owner, repo, token, branch = "main", prefix = "kv
 
 // --- choosing a driver from the environment ---------------------------------
 
-export function driverFromEnv(env) {
+export async function driverFromEnv(env) {
   const kind = String((env && env.STATE_DRIVER) || "").toLowerCase();
   if (kind === "memory") return memoryDriver();
   if (kind === "file") return fileDriver(env.STATE_DIR || "/tmp/bot-state");

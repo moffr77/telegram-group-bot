@@ -15,7 +15,7 @@ import { buildEnv, makeHandler, startNodeServer } from "./server.js";
 
 const rawEnv = { ...process.env };
 const hostId = rawEnv.HOST_ID || "fallback";
-const state = makeKv({ driver: driverFromEnv(rawEnv) });
+const state = makeKv({ driver: await driverFromEnv(rawEnv) });
 const env = buildEnv({ base: rawEnv, state, hostId });
 const { handle } = makeHandler({ worker, env, hostId, store: state });
 

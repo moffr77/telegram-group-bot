@@ -15,7 +15,7 @@ import { makeKv, driverFromEnv } from "./kv.js";
 import { runWatchdog, telegramClient, DEFAULT_WATCHDOG } from "./watchdog.js";
 
 const rawEnv = { ...process.env };
-const state = makeKv({ driver: driverFromEnv(rawEnv) });
+const state = makeKv({ driver: await driverFromEnv(rawEnv) });
 const cfg = {
   ...DEFAULT_WATCHDOG,
   primaryBase: rawEnv.PRIMARY_BASE || DEFAULT_WATCHDOG.primaryBase,

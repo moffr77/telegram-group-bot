@@ -20,11 +20,11 @@ import { runWatchdog, telegramClient, DEFAULT_WATCHDOG } from "./watchdog.js";
 
 const rawEnv = Deno.env.toObject();
 const hostId = rawEnv.HOST_ID || "fallback";
-const state = makeKv({ driver: driverFromEnv(rawEnv) });
+const state = makeKv({ driver: await driverFromEnv(rawEnv) });
 const env = buildEnv({ base: rawEnv, state, hostId });
 const { handle, isActive } = makeHandler({ worker, env, hostId, store: state });
 
-Deno.serve(handle);
+Deno.serve({ port: Number(rawEnv.PORT) || 8000, hostname: rawEnv.HOST || "0.0.0.0" }, handle);
 
 const cfg = {
   ...DEFAULT_WATCHDOG,
@@ -38,7 +38,17 @@ const telegram = telegramClient({
   apiBase: rawEnv.TELEGRAM_API_BASE || "https://api.telegram.org",
 });
 
-Deno.cron("bot-sweeps", "* * * * *", async () => {
+function cron(name, spec, fn) {
+  // Deno Deploy runs these; a plain `deno run` needs --unstable-cron. If the
+  // runtime has no cron at all the server still has to come up.
+  try {
+    Deno.cron(name, spec, fn);
+  } catch (err) {
+    console.error(`cron ${name} not available on this runtime: ${err && err.message}`);
+  }
+}
+
+cron("bot-sweeps", "* * * * *", async () => {
   if (!(await isActive())) return;
   const ctx = {
     waitUntil(promise) {
@@ -49,7 +59,8 @@ Deno.cron("bot-sweeps", "* * * * *", async () => {
   await worker.scheduled({ cron: "* * * * *", scheduledTime: Date.now() }, env, ctx);
 });
 
-Deno.cron("webhook-watchdog", "* * * * *", async () => {
+cron("webhook-watchdog", "* * * * *", async () => {
+  if (!cfg.fallbackBase) return;
   const report = await runWatchdog({
     cfg,
     telegram,
