@@ -461,6 +461,164 @@ if (!OFFLINE) {
   check("group menu still refuses non-admins", refused.some((t) => t.includes("admins only")), refused.join(" | "));
 }
 
+// 20. batch 1: clear, lock, slowmode, poll, suggest, rank
+{
+  calls.length = 0;
+  await send(baseEnv, message("clear 10", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const confirm = callsOf("sendMessage").pop();
+  check("clear asks for confirmation first", Boolean(confirm && confirm.payload.reply_markup) && callsOf("deleteMessage").length === 0, (confirm && confirm.payload.text || "").slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, {
+    update_id: (updateId += 1),
+    callback_query: {
+      id: `cb-clear-${updateId}`,
+      from: { id: ADMIN_ID, first_name: "Admin" },
+      data: "clr:ok:5",
+      message: { message_id: 300, chat: { id: GROUP_ID, type: "supergroup" } },
+    },
+  });
+  check("clear confirm deletes messages", callsOf("deleteMessage").length === 5, `${callsOf("deleteMessage").length} deletes`);
+
+  calls.length = 0;
+  await send(baseEnv, message("lock", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("lock sets chat permissions", callsOf("setChatPermissions").length === 1 && callsOf("setChatPermissions")[0].payload.permissions.can_send_messages === false);
+
+  calls.length = 0;
+  await send(baseEnv, message("slowmode 15", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("slowmode replies", lastText().includes("15 seconds"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("poll Best day? | Friday | Saturday", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const poll = callsOf("sendPoll").pop();
+  check("poll posts a native poll", Boolean(poll) && poll.payload.options.length === 2, poll ? JSON.stringify(poll.payload.options) : "none");
+
+  calls.length = 0;
+  await send(baseEnv, message("suggest Add a rules channel", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  const sg = callsOf("sendMessage").pop();
+  check("suggest posts with vote buttons", Boolean(sg && sg.payload.reply_markup), (sg && sg.payload.text || "").slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("rank", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("rank answers with a card", lastText().includes("Level"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("remind 1h take the bins", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("remind needs KV or says so", lastText().includes("Reminder") || lastText().includes("KV"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("rep", { from: { id: ADMIN_ID, first_name: "Admin" }, extra: { reply_to_message: { message_id: 9, from: { id: MEMBER_ID, first_name: "Member" } } } }));
+  check("rep needs a reply target or explains", lastText().length > 0, lastText().slice(0, 50));
+
+  // 21. batch 2 and 3: economy, games, fun, tools
+  calls.length = 0;
+  await send(baseEnv, message("slowmode 0", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+
+  calls.length = 0;
+  await send(baseEnv, message("daily", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("daily pays coins", lastText().includes("+50 coins"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("daily", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("daily refuses a second claim", lastText().includes("already claimed"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("balance", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("balance shows coins", lastText().includes("50 coins"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("top", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("top lists members", lastText().includes("Richest members") || lastText().includes("Member"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("pay 10", { from: { id: ADMIN_ID, first_name: "Admin" }, extra: { reply_to_message: { message_id: 9, from: { id: MEMBER_ID, first_name: "Member" } } } }));
+  check("pay refuses when the payer has no coins", lastText().includes("only have"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("ttt", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const tttMsg = callsOf("sendMessage").pop();
+  check("ttt posts a 3x3 keyboard", Boolean(tttMsg && tttMsg.payload.reply_markup && tttMsg.payload.reply_markup.inline_keyboard.length === 3));
+
+  calls.length = 0;
+  await send(baseEnv, {
+    update_id: (updateId += 1),
+    callback_query: {
+      id: `cb-ttt-${updateId}`,
+      from: { id: ADMIN_ID, first_name: "Admin" },
+      data: "ttt:0",
+      message: { message_id: 400, chat: { id: GROUP_ID, type: "supergroup" } },
+    },
+  });
+  check("ttt move answers and edits the board", callsOf("answerCallbackQuery").length === 1 && callsOf("editMessageText").length === 1,
+    `${callsOf("answerCallbackQuery").length} answers / ${callsOf("editMessageText").length} edits`);
+
+  calls.length = 0;
+  await send(baseEnv, message("rps", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  const rpsMsg = callsOf("sendMessage").pop();
+  check("rps posts three move buttons", Boolean(rpsMsg && rpsMsg.payload.reply_markup && rpsMsg.payload.reply_markup.inline_keyboard[0].length === 3));
+
+  calls.length = 0;
+  await send(baseEnv, {
+    update_id: (updateId += 1),
+    callback_query: {
+      id: `cb-rps-${updateId}`,
+      from: { id: MEMBER_ID, first_name: "Member" },
+      data: "rps:rock",
+      message: { message_id: 401, chat: { id: GROUP_ID, type: "supergroup" } },
+    },
+  });
+  check("rps answers and edits the result", callsOf("answerCallbackQuery").length === 1 && callsOf("editMessageText").length === 1,
+    `${callsOf("answerCallbackQuery").length} answers / ${callsOf("editMessageText").length} edits`);
+
+  calls.length = 0;
+  await send(baseEnv, message("trivia", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("trivia posts a question", lastText().includes("Trivia"), lastText().slice(0, 50));
+
+  for (const name of ["truth", "dare", "meme", "joke"]) {
+    calls.length = 0;
+    await send(baseEnv, message(name, { from: { id: MEMBER_ID, first_name: "Member" } }));
+    const out = callsOf("sendMessage").pop();
+    check(`${name} answers with a button`, Boolean(out && out.payload.reply_markup), lastText().slice(0, 40));
+  }
+
+  calls.length = 0;
+  await send(baseEnv, {
+    update_id: (updateId += 1),
+    callback_query: {
+      id: `cb-td-${updateId}`,
+      from: { id: MEMBER_ID, first_name: "Member" },
+      data: "td:dare",
+      message: { message_id: 402, chat: { id: GROUP_ID, type: "supergroup" } },
+    },
+  });
+  check("truth or dare reroll answers and edits", callsOf("answerCallbackQuery").length === 1 && callsOf("editMessageText").length === 1,
+    `${callsOf("answerCallbackQuery").length} answers / ${callsOf("editMessageText").length} edits`);
+
+  calls.length = 0;
+  await send(baseEnv, message("ship Ali | Sara", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("ship returns a percentage", /\d+%/.test(lastText()), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("userinfo", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("userinfo shows the asker", lastText().includes("User info") && lastText().includes(String(MEMBER_ID)), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("serverinfo", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("serverinfo shows the member count", lastText().includes("Group info") && lastText().includes("42"), lastText().slice(0, 60));
+
+  calls.length = 0;
+  await send(baseEnv, message("weather", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("weather asks for a city", lastText().includes("Which city"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("crypto", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("crypto asks for a coin", lastText().includes("Which coin"), lastText().slice(0, 50));
+
+  calls.length = 0;
+  await send(baseEnv, message("shorten notalink", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("shorten rejects a non-link", lastText().includes("full link"), lastText().slice(0, 50));
+}
+
 server.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
