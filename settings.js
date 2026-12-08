@@ -33,7 +33,9 @@ export const DEFAULT_SETTINGS = {
   ai: { enabled: true, replyOnMention: true },
   rules: { text: "" },
   quiz: { enabled: true, daily: "", bank: [] },
-  points: { weeklyReset: false },
+  points: { weeklyReset: false, lastReset: "" },
+  challenge: { title: "", deadline: "", startedAt: 0, reminded: false, participants: [] },
+  game: { active: false },
   captcha: { enabled: true, timeoutSeconds: 120 },
   log: { enabled: true },
 };
