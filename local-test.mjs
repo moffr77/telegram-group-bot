@@ -1,0 +1,379 @@
+// local-test.mjs
+// Runs the Worker's fetch handler against a mock Telegram API.
+// Groq and Gemini are mocked, so the whole moderation and AI plumbing is
+// exercised without any real key. The keyless route is called live at the end
+// (skip that part with --offline).
+//
+//   node local-test.mjs
+//   node local-test.mjs --offline
+
+import http from "node:http";
+import worker from "./index.js";
+
+const OFFLINE = process.argv.includes("--offline");
+const ADMIN_ID = 111;
+const MEMBER_ID = 222;
+const BOT_ID = 999;
+const GROUP_ID = -1001234567890;
+
+const calls = [];
+const results = [];
+
+function check(name, condition, detail = "") {
+  results.push({ name, ok: Boolean(condition), detail });
+  console.log(`${condition ? "PASS" : "FAIL"}  ${name}${detail ? `  -> ${detail}` : ""}`);
+}
+
+// --- mock Telegram -----------------------------------------------------------
+
+function startMockTelegram() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => {
+        body += c;
+      });
+      req.on("end", () => {
+        const method = req.url.split("/").pop();
+        let payload = {};
+        try {
+          payload = JSON.parse(body || "{}");
+        } catch {
+          payload = {};
+        }
+        calls.push({ method, payload });
+
+        let result = { message_id: calls.length, chat: { id: payload.chat_id }, date: 0 };
+        if (method === "getMe") result = { id: BOT_ID, is_bot: true, username: "test_group_bot", first_name: "Test" };
+        if (method === "getChatMember") {
+          const isAdmin = payload.user_id === ADMIN_ID;
+          result = {
+            status: isAdmin ? "administrator" : "member",
+            user: { id: payload.user_id, is_bot: false, first_name: isAdmin ? "Admin" : "Member" },
+            can_delete_messages: isAdmin,
+            can_restrict_members: isAdmin,
+          };
+        }
+        if (method === "getChatAdministrators") result = [{ status: "creator", user: { id: ADMIN_ID, first_name: "Admin" } }];
+        if (method === "getChatMemberCount") result = 42;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, result }));
+      });
+    });
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+// --- mock model providers ----------------------------------------------------
+
+let groqBehaviour = "ok"; // ok | missing-model | down
+let geminiBehaviour = "ok"; // ok | down
+const aiCalls = [];
+
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+}
+
+function installFetchMock(realFetch) {
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("127.0.0.1")) return realFetch(input, init);
+
+    if (url.startsWith("https://api.groq.com")) {
+      const payload = JSON.parse(init.body);
+      aiCalls.push({ provider: "groq", model: payload.model, auth: init.headers.authorization, body: payload });
+      if (groqBehaviour === "down") {
+        return jsonResponse({ error: { message: "rate limited" } }, 429);
+      }
+      if (groqBehaviour === "missing-model" && payload.model === "openai/gpt-oss-120b") {
+        return jsonResponse({ error: { message: "The model does not exist", code: "model_not_found" } }, 404);
+      }
+      return jsonResponse({
+        model: payload.model,
+        choices: [{ message: { role: "assistant", content: `رد من Groq (${payload.model})` } }],
+      });
+    }
+
+    if (url.startsWith("https://generativelanguage.googleapis.com")) {
+      const payload = JSON.parse(init.body);
+      aiCalls.push({ provider: "gemini", model: url, hasKey: Boolean(init.headers["x-goog-api-key"]), body: payload });
+      if (geminiBehaviour === "down") return jsonResponse({ error: { message: "quota" } }, 429);
+      return jsonResponse({
+        candidates: [{ content: { parts: [{ text: "رد من Gemini" }] } }],
+      });
+    }
+
+    if (url.startsWith("https://text.pollinations.ai") || url.startsWith("https://api.llm7.io")) {
+      aiCalls.push({ provider: "keyless", url: url.split("?")[0] });
+      return jsonResponse({ error: { message: "should not be needed" } }, 503);
+    }
+
+    return realFetch(input, init);
+  };
+}
+
+// --- helpers -----------------------------------------------------------------
+
+function makeCtx() {
+  const pending = [];
+  return { ctx: { waitUntil: (p) => pending.push(p) }, pending };
+}
+
+let updateId = 5000;
+
+async function send(env, update) {
+  const { ctx, pending } = makeCtx();
+  const res = await worker.fetch(
+    new Request("https://example.workers.dev/telegram/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(update),
+    }),
+    env,
+    ctx
+  );
+  await Promise.all(pending);
+  return res;
+}
+
+function message(text, opts = {}) {
+  const from = opts.from || { id: MEMBER_ID, is_bot: false, first_name: "Member" };
+  return {
+    update_id: (updateId += 1),
+    message: {
+      message_id: (updateId += 1),
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: GROUP_ID, type: "supergroup", title: "Test Group" },
+      from,
+      text,
+      ...(opts.extra || {}),
+    },
+  };
+}
+
+function lastText() {
+  const sends = calls.filter((c) => c.method === "sendMessage");
+  return sends.length ? sends[sends.length - 1].payload.text : "";
+}
+
+function callsOf(method) {
+  return calls.filter((c) => c.method === method);
+}
+
+// --- run ---------------------------------------------------------------------
+
+const server = await startMockTelegram();
+const realFetch = globalThis.fetch;
+installFetchMock(realFetch);
+
+const port = server.address().port;
+const baseEnv = {
+  TELEGRAM_BOT_TOKEN: "TEST:TOKEN",
+  TELEGRAM_API_BASE: `http://127.0.0.1:${port}`,
+  GROQ_API_KEY: "gsk_test_key",
+  GEMINI_API_KEY: "gm_test_key",
+  SHOW_DIAGNOSTICS: "1",
+};
+
+// 1. health
+{
+  const res = await worker.fetch(new Request("https://example.workers.dev/health"), baseEnv, makeCtx().ctx);
+  const body = await res.json();
+  check("health reports configured providers", body.ok && body.groq && body.gemini && body.token_configured, JSON.stringify(body));
+}
+
+// 2. webhook secret
+{
+  const guarded = { ...baseEnv, TELEGRAM_WEBHOOK_SECRET: "s3cret" };
+  const res = await worker.fetch(
+    new Request("https://example.workers.dev/telegram/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(message("/help")),
+    }),
+    guarded,
+    makeCtx().ctx
+  );
+  check("webhook rejects a wrong secret token", res.status === 403, `status ${res.status}`);
+}
+
+// 3. welcome
+{
+  calls.length = 0;
+  await send(baseEnv, {
+    update_id: (updateId += 1),
+    message: {
+      message_id: (updateId += 1),
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: GROUP_ID, type: "supergroup", title: "Test Group" },
+      from: { id: ADMIN_ID, first_name: "Admin" },
+      new_chat_members: [{ id: 333, is_bot: false, first_name: "Newbie", username: "newbie" }],
+    },
+  });
+  const text = lastText();
+  check("welcome names the new member and the group", text.includes("Newbie") && text.includes("Test Group"), text.slice(0, 60));
+}
+
+// 4. /help works for everyone
+{
+  calls.length = 0;
+  await send(baseEnv, message("/help"));
+  check("/help answers", lastText().includes("/settings"), lastText().slice(0, 40));
+}
+
+// 5. non-admin cannot use admin commands
+{
+  calls.length = 0;
+  await send(baseEnv, message("/ban 444"));
+  check("non-admin gets refused", lastText().includes("للأدمن"), lastText().slice(0, 40));
+  check("non-admin ban did not call banChatMember", callsOf("banChatMember").length === 0);
+}
+
+// 6. anti-link deletes and warns a member
+{
+  calls.length = 0;
+  await send(baseEnv, message("شوفوا اللينك ده https://spam.example.com/x"));
+  check("link is deleted", callsOf("deleteMessage").length === 1);
+  const text = lastText();
+  check("member is warned", text.includes("لينك") && text.includes("تحذير"), text.slice(0, 80));
+}
+
+// 7. escalation: mute on the third strike, ban on the fifth
+{
+  for (let i = 0; i < 4; i += 1) {
+    await send(baseEnv, message(`لينك تاني https://spam.example.com/${i}`));
+  }
+  check("third strike mutes", callsOf("restrictChatMember").length >= 1, `${callsOf("restrictChatMember").length} restrict calls`);
+  check("fifth strike bans", callsOf("banChatMember").length >= 1, `${callsOf("banChatMember").length} ban calls`);
+}
+
+// 8. admins are never filtered
+{
+  calls.length = 0;
+  await send(baseEnv, message("لينك من الأدمن https://ok.example.com", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("admin link is left alone", callsOf("deleteMessage").length === 0);
+}
+
+// 9. /ask goes to Groq first with the key in the header
+{
+  calls.length = 0;
+  aiCalls.length = 0;
+  await send(baseEnv, message("/ask يعني ايه DNS؟", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  const groq = aiCalls.find((c) => c.provider === "groq");
+  check("/ask calls Groq first", Boolean(groq) && groq.auth === "Bearer gsk_test_key", groq ? groq.model : "no groq call");
+  check("/ask replies with the model answer", lastText().includes("رد من Groq"), lastText().slice(0, 40));
+}
+
+// 10. Groq model fallback when a model id is gone
+{
+  calls.length = 0;
+  aiCalls.length = 0;
+  groqBehaviour = "missing-model";
+  await send(baseEnv, message("/ask سؤال تاني", { from: { id: 224, first_name: "Asker2" } }));
+  const used = aiCalls.filter((c) => c.provider === "groq").map((c) => c.model);
+  check(
+    "dead Groq model id falls through to the next one",
+    used.length >= 2 && used[0] === "openai/gpt-oss-120b" && used[used.length - 1] === "qwen/qwen3.8-27b",
+    used.join(" -> ")
+  );
+  groqBehaviour = "ok";
+}
+
+// 11. Gemini takes over when Groq is down
+{
+  calls.length = 0;
+  aiCalls.length = 0;
+  groqBehaviour = "down";
+  await send(baseEnv, message("/ask ولو Groq وقع؟", { from: { id: 225, first_name: "Asker3" } }));
+  const gem = aiCalls.find((c) => c.provider === "gemini");
+  check("Groq down -> Gemini answers", Boolean(gem) && lastText().includes("Gemini"), lastText().slice(0, 40));
+  check("Gemini key travels in a header", Boolean(gem && gem.hasKey), gem ? gem.model.split("/models/")[1] : "no call");
+  check("Gemini body uses contents + systemInstruction", Boolean(gem && gem.body && Array.isArray(gem.body.contents) && gem.body.systemInstruction), "shape ok");
+  groqBehaviour = "ok";
+}
+
+// 12. /summary needs admin and summarises the logged messages
+{
+  calls.length = 0;
+  aiCalls.length = 0;
+  for (let i = 1; i <= 4; i += 1) {
+    await send(baseEnv, message(`رسالة رقم ${i} عن خطة الأسبوع`, { from: { id: MEMBER_ID, first_name: "Member" } }));
+  }
+  calls.length = 0;
+  await send(baseEnv, message("/summary", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("/summary replies with a summary", lastText().includes("ملخص آخر"), lastText().slice(0, 40));
+  const prompt = JSON.stringify(aiCalls[0] ? aiCalls[0].body : {});
+  check("/summary prompt carries the logged messages", prompt.includes("خطة الأسبوع"), prompt.slice(0, 60));
+}
+
+// 13. everything down -> clear Arabic error, not silence
+{
+  calls.length = 0;
+  groqBehaviour = "down";
+  geminiBehaviour = "down";
+  const envNoKeyless = { ...baseEnv };
+  await send(envNoKeyless, message("/ask سؤال والبوت واقع", { from: { id: 226, first_name: "Asker4" } }));
+  const text = lastText();
+  check("all providers down -> clear Arabic error", text.includes("مش متاحة") || text.includes("جرّب بعد دقيقة"), text.slice(0, 60));
+  groqBehaviour = "ok";
+  geminiBehaviour = "ok";
+}
+
+// 14. settings toggle via inline button
+{
+  calls.length = 0;
+  await send(baseEnv, message("/settings", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const sent = callsOf("sendMessage").pop();
+  check("/settings shows toggle buttons", Boolean(sent && sent.payload.reply_markup && sent.payload.reply_markup.inline_keyboard), "keyboard present");
+
+  calls.length = 0;
+  await send(baseEnv, {
+    update_id: (updateId += 1),
+    callback_query: {
+      id: "cb1",
+      from: { id: ADMIN_ID, first_name: "Admin" },
+      data: "set:antilink",
+      message: { message_id: 77, chat: { id: GROUP_ID, type: "supergroup" } },
+    },
+  });
+  check("button press edits the settings message", callsOf("editMessageText").length === 1);
+}
+
+// 15. duplicate update is ignored
+{
+  calls.length = 0;
+  const dup = message("/help");
+  await send(baseEnv, dup);
+  const first = calls.length;
+  await send(baseEnv, dup);
+  check("duplicate update_id ignored", first > 0 && calls.length === first, `${first} then ${calls.length}`);
+}
+
+// 16. live keyless route with no AI keys at all
+if (!OFFLINE) {
+  const liveEnv = {
+    TELEGRAM_BOT_TOKEN: "TEST:TOKEN",
+    TELEGRAM_API_BASE: `http://127.0.0.1:${port}`,
+  };
+  globalThis.fetch = realFetch; // let the keyless call go out for real
+  calls.length = 0;
+  const started = Date.now();
+  await send(liveEnv, message("/ask اكتب جملة واحدة قصيرة عن القاهرة", { from: { id: 227, first_name: "Asker5" } }));
+  const text = lastText();
+  const elapsed = Date.now() - started;
+  const busy = text.includes("مش متاحة") || text.includes("استنى");
+  if (busy) {
+    // The free route is rate limited per IP and often is; that is the exact
+    // reason the chain exists. Report it instead of failing the suite.
+    console.log(`SKIP  keyless route is rate limited right now (${elapsed}ms): ${text.slice(0, 60)}`);
+  } else if (/[\u0600-\u06FF]/.test(text)) {
+    check("keyless route answers live with no keys", text.length > 10, `${elapsed}ms: ${text.slice(0, 70).replace(/\n/g, " ")}`);
+  } else {
+    console.log(`INFO  keyless route answered, but not in Arabic (${elapsed}ms): ${text.slice(0, 70)}`);
+  }
+}
+
+server.close();
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+process.exit(failed.length ? 1 : 0);
