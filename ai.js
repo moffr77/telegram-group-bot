@@ -58,6 +58,24 @@ export async function ask(env, { question, entries, preferred, maxTokens = 900 }
   return runChat(env, { messages: askMessages({ question, entries }), maxTokens, preferred });
 }
 
+export function translateMessages({ text, target }) {
+  return [
+    { role: "system", content: "You are a translator. Return only the translation, nothing else." },
+    {
+      role: "user",
+      content: [
+        `Translate the message below into ${target}. Keep names, links and numbers as they are.`,
+        "",
+        text,
+      ].join("\n"),
+    },
+  ];
+}
+
+export async function translate(env, { text, target, preferred, maxTokens = 900 }) {
+  return runChat(env, { messages: translateMessages({ text, target }), maxTokens, preferred });
+}
+
 export async function summarize(env, { entries, preferred, maxTokens = 1200 }) {
   return runChat(env, { messages: summaryMessages(entries, entries.length), maxTokens, preferred });
 }
