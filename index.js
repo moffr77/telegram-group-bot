@@ -61,6 +61,12 @@ const HELP_TEXT = [
   "/logs set -1001234567890 | /logs off",
   "/poll Question | option | option",
   "",
+  "",
+  "Economy: /daily /balance /pay 20 (as a reply) /top",
+  "Games: /ttt (reply to a member) /rps /trivia",
+  "Fun: /truth /dare /meme /joke /ship name | name",
+  "Tools: /weather Cairo /crypto btc /shorten link /userinfo /serverinfo",
+  "",
   "Member commands: /rank /rep /suggest /ticket /remind 1h text /points /quiz",
 ].join("\n");
 
@@ -320,6 +326,11 @@ async function handleMessage(message, env) {
     if (solved) return;
   }
 
+  if (isGroup && text && !text.startsWith("/")) {
+    const triviaWin = await checkTrivia(env, chatId, message, text).catch(() => false);
+    if (triviaWin) return;
+  }
+
   if (isGroup && text) {
     const groupSettings = await getSettings(env, chatId);
     const slow = Number((groupSettings.slowmode && groupSettings.slowmode.seconds) || 0);
@@ -549,7 +560,10 @@ const MODERATION_WORDS = new Set([
 const NAKED_WORDS = new Set([
   "start", "help", "id", "settings", "welcome", "antilink", "antispam", "words", "stats",
   "rules", "report", "ai", "leaderboard", "lock", "unlock", "ticket", "rank", "rep",
+  "daily", "balance", "wallet", "top", "ttt", "rps", "trivia", "truth", "dare", "meme",
+  "joke", "userinfo", "whois", "serverinfo", "groupinfo",
 ]);
+const OPTIONAL_WORDS = new Set(["ship", "pay", "weather", "crypto", "shorten", "short"]);
 const FREETEXT_WORDS = new Set([
   "clear", "slowmode", "logs", "poll", "suggest", "remind",
   "ask", "translate", "setwelcome", "setrules", "allow", "unallow", "addword", "delword",
@@ -576,6 +590,9 @@ function parseCommand(text) {
   if (word === "quiz" || word === "challenge" || word === "game" || word === "points") {
     return { name: word, target: null, args };
   }
+  if (OPTIONAL_WORDS.has(word)) {
+    return { name: word, target: null, args };
+  }
   if (FREETEXT_WORDS.has(word)) {
     return args ? { name: word, target: null, args } : null;
   }
@@ -599,6 +616,508 @@ function replyParams(message) {
   return { reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
 }
 
+// --- small KV helper for the extra features ----------------------------------
+const memKv = new Map();
+
+async function storeGet(env, key) {
+  try {
+    if (env && env.STATE && typeof env.STATE.get === "function") {
+      const raw = await env.STATE.get(key);
+      return raw ? JSON.parse(raw) : null;
+    }
+  } catch {
+    return null;
+  }
+  return memKv.has(key) ? memKv.get(key) : null;
+}
+
+async function storePut(env, key, value, ttl) {
+  if (env && env.STATE && typeof env.STATE.put === "function") {
+    await env.STATE.put(key, JSON.stringify(value), ttl ? { expirationTtl: ttl } : {});
+    return;
+  }
+  memKv.set(key, value);
+}
+
+async function storeDel(env, key) {
+  if (env && env.STATE && typeof env.STATE.delete === "function") {
+    await env.STATE.delete(key);
+    return;
+  }
+  memKv.delete(key);
+}
+
+// --- economy -----------------------------------------------------------------
+const DAILY_COINS = 50;
+const DAILY_MS = 24 * 60 * 60 * 1000;
+
+async function ecoGet(env, chatId) {
+  const data = await storeGet(env, `eco:${chatId}`);
+  return data && data.users ? data : { users: {} };
+}
+
+async function ecoAdd(env, chatId, user, amount) {
+  const eco = await ecoGet(env, chatId);
+  const id = String(user.id);
+  const rec = eco.users[id] || { name: displayName(user), coins: 0, lastDaily: 0 };
+  rec.name = displayName(user);
+  rec.coins = Math.max(0, Math.round(Number(rec.coins || 0) + Number(amount || 0)));
+  eco.users[id] = rec;
+  const ids = Object.keys(eco.users);
+  if (ids.length > 400) {
+    ids
+      .sort((a, b) => Number(eco.users[a].coins || 0) - Number(eco.users[b].coins || 0))
+      .slice(0, ids.length - 400)
+      .forEach((key) => delete eco.users[key]);
+  }
+  await storePut(env, `eco:${chatId}`, eco);
+  return rec;
+}
+
+async function dailyCommand(message, env, chatId) {
+  const eco = await ecoGet(env, chatId);
+  const id = String(message.from.id);
+  const rec = eco.users[id] || { name: displayName(message.from), coins: 0, lastDaily: 0 };
+  const wait = DAILY_MS - (Date.now() - Number(rec.lastDaily || 0));
+  if (wait > 0) {
+    const hours = Math.max(1, Math.ceil(wait / 3600000));
+    await tg.sendMessage(env, chatId, `You already claimed today. Come back in about ${hours}h.`, replyParams(message));
+    return;
+  }
+  rec.lastDaily = Date.now();
+  rec.name = displayName(message.from);
+  rec.coins = Number(rec.coins || 0) + DAILY_COINS;
+  eco.users[id] = rec;
+  await storePut(env, `eco:${chatId}`, eco);
+  await tg.sendMessage(env, chatId, `+${DAILY_COINS} coins. Balance: ${rec.coins}.`, replyParams(message));
+}
+
+async function balanceCommand(message, env, chatId) {
+  const eco = await ecoGet(env, chatId);
+  const rec = eco.users[String(message.from.id)] || { coins: 0 };
+  await tg.sendMessage(env, chatId, `You have ${Number(rec.coins || 0)} coins.`, replyParams(message));
+}
+
+async function payCommand(message, env, chatId, args) {
+  const target = message.reply_to_message && message.reply_to_message.from;
+  const amount = Math.floor(Number(String(args).split(/\s+/)[0]));
+  if (!target || target.is_bot) {
+    await tg.sendMessage(env, chatId, "Reply to the member you want to pay: pay 20 (as a reply).", replyParams(message));
+    return;
+  }
+  if (!Number.isFinite(amount) || amount <= 0) {
+    await tg.sendMessage(env, chatId, "Give a positive whole number of coins, e.g. pay 20.", replyParams(message));
+    return;
+  }
+  if (String(target.id) === String(message.from.id)) {
+    await tg.sendMessage(env, chatId, "You cannot pay yourself.", replyParams(message));
+    return;
+  }
+  const eco = await ecoGet(env, chatId);
+  const sender = eco.users[String(message.from.id)] || { coins: 0 };
+  if (Number(sender.coins || 0) < amount) {
+    await tg.sendMessage(env, chatId, `You only have ${Number(sender.coins || 0)} coins.`, replyParams(message));
+    return;
+  }
+  await ecoAdd(env, chatId, message.from, -amount);
+  const after = await ecoAdd(env, chatId, target, amount);
+  await tg.sendMessage(env, chatId, `${displayName(message.from)} paid ${amount} coins to ${displayName(target)}. Their balance: ${after.coins}.`, replyParams(message));
+}
+
+async function topCommand(message, env, chatId) {
+  const eco = await ecoGet(env, chatId);
+  const rows = Object.entries(eco.users)
+    .map(([id, rec]) => ({ id, name: rec.name || id, coins: Number(rec.coins || 0) }))
+    .sort((a, b) => b.coins - a.coins)
+    .slice(0, 10);
+  if (!rows.length) {
+    await tg.sendMessage(env, chatId, "Nobody has coins yet. Try daily.", replyParams(message));
+    return;
+  }
+  const body = rows.map((r, i) => `${i + 1}. ${escapeHtml(r.name)}: ${r.coins}`).join("\n");
+  await tg.sendMessage(env, chatId, `<b>Richest members</b>\n${body}`, { parse_mode: "HTML", ...replyParams(message) });
+}
+
+// --- tic tac toe -------------------------------------------------------------
+const TTT_LINES = [
+  [0, 1, 2], [3, 4, 5], [6, 7, 8],
+  [0, 3, 6], [1, 4, 7], [2, 5, 8],
+  [0, 4, 8], [2, 4, 6],
+];
+
+function tttKeyboard(board) {
+  const rows = [];
+  for (let r = 0; r < 3; r += 1) {
+    const row = [];
+    for (let c = 0; c < 3; c += 1) {
+      const i = r * 3 + c;
+      const mark = board[i] || " ";
+      row.push({ text: mark === " " ? "\u00b7" : mark, callback_data: `ttt:${i}` });
+    }
+    rows.push(row);
+  }
+  return { inline_keyboard: rows };
+}
+
+function tttWinner(board) {
+  for (const [a, b, c] of TTT_LINES) {
+    if (board[a] !== " " && board[a] === board[b] && board[b] === board[c]) return board[a];
+  }
+  return board.every((cell) => cell !== " ") ? "draw" : "";
+}
+
+function tttBotMove(board) {
+  const free = board.map((cell, i) => (cell === " " ? i : -1)).filter((i) => i >= 0);
+  if (!free.length) return -1;
+  return free[Math.floor(Math.random() * free.length)];
+}
+
+async function tttCommand(message, env, chatId) {
+  const existing = await storeGet(env, `ttg:${chatId}`);
+  if (existing && existing.board && !tttWinner(existing.board)) {
+    await tg.sendMessage(env, chatId, "A game is already running in this group. Finish it or wait 15 minutes.", replyParams(message));
+    return;
+  }
+  const opponent = message.reply_to_message && message.reply_to_message.from;
+  const vsMember = Boolean(opponent && !opponent.is_bot && String(opponent.id) !== String(message.from.id));
+  const game = {
+    board: [" ", " ", " ", " ", " ", " ", " ", " ", " "],
+    x: message.from.id,
+    xName: displayName(message.from),
+    o: vsMember ? opponent.id : 0,
+    oName: vsMember ? displayName(opponent) : "Bot",
+    bot: !vsMember,
+    turn: "X",
+    msg: 0,
+  };
+  const sent = await tg.sendMessage(
+    env,
+    chatId,
+    `<b>Tic tac toe</b>\nX: ${escapeHtml(game.xName)}\nO: ${escapeHtml(game.oName)}\n${escapeHtml(game.xName)} starts.`,
+    { parse_mode: "HTML", reply_markup: tttKeyboard(game.board), ...replyParams(message) }
+  );
+  game.msg = sent && sent.message_id ? sent.message_id : 0;
+  await storePut(env, `ttg:${chatId}`, game, 900);
+}
+
+// --- rock paper scissors -----------------------------------------------------
+const RPS_MOVES = ["rock", "paper", "scissors"];
+const RPS_BEATS = { rock: "scissors", paper: "rock", scissors: "paper" };
+const RPS_EMOJI = { rock: "\u270a", paper: "\u270b", scissors: "\u270c\ufe0f" };
+
+function rpsKeyboard() {
+  return {
+    inline_keyboard: [
+      RPS_MOVES.map((m) => ({ text: `${RPS_EMOJI[m]} ${m}`, callback_data: `rps:${m}` })),
+    ],
+  };
+}
+
+// --- trivia ------------------------------------------------------------------
+const TRIVIA = [
+  { q: "Which planet is known as the Red Planet?", a: "mars" },
+  { q: "How many sides does a hexagon have?", a: "6" },
+  { q: "What is the capital of Japan?", a: "tokyo" },
+  { q: "Which gas do plants take in from the air?", a: "carbon dioxide" },
+  { q: "What does HTTP stand for? (three words)", a: "hypertext transfer protocol" },
+  { q: "How many bits are in one byte?", a: "8" },
+  { q: "Which ocean is the largest?", a: "pacific" },
+  { q: "What is 12 x 12?", a: "144" },
+  { q: "Which language runs in a web browser and shares its name with a coffee?", a: "javascript" },
+  { q: "What is the chemical symbol for gold?", a: "au" },
+];
+
+function normaliseAnswer(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function triviaCommand(message, env, chatId) {
+  const pick = TRIVIA[Math.floor(Math.random() * TRIVIA.length)];
+  await storePut(env, `triv:${chatId}`, { a: pick.a, by: message.from.id, at: Date.now() }, 900);
+  await tg.sendMessage(
+    env,
+    chatId,
+    `<b>Trivia</b>\n${escapeHtml(pick.q)}\nFirst correct answer in the chat wins 20 coins.`,
+    { parse_mode: "HTML", ...replyParams(message) }
+  );
+}
+
+async function checkTrivia(env, chatId, message, text) {
+  const state = await storeGet(env, `triv:${chatId}`);
+  if (!state || !state.a) return false;
+  if (Date.now() - Number(state.at || 0) > 15 * 60 * 1000) {
+    await storeDel(env, `triv:${chatId}`);
+    return false;
+  }
+  if (normaliseAnswer(text) !== normaliseAnswer(state.a)) return false;
+  await storeDel(env, `triv:${chatId}`);
+  const rec = await ecoAdd(env, chatId, message.from, 20);
+  await tg.sendMessage(
+    env,
+    chatId,
+    `${escapeHtml(displayName(message.from))} got it: ${escapeHtml(state.a)}. +20 coins (balance ${rec.coins}).`,
+    { parse_mode: "HTML" }
+  );
+  return true;
+}
+
+// --- truth and dare, meme, joke, ship ---------------------------------------
+const TRUTH_PROMPTS = [
+  "What is the last thing you searched for on your phone?",
+  "What is one app you would delete if you had to?",
+  "What is the longest you have gone without sleep?",
+  "What is a small thing that instantly annoys you?",
+  "What is the last photo in your camera roll? Describe it.",
+  "What is one skill you wish you had?",
+  "What is the most useless fact you know?",
+  "What is your most used emoji?",
+];
+
+const DARE_PROMPTS = [
+  "Send the last photo in your gallery.",
+  "Write your next three messages in emojis only.",
+  "Send a voice note singing one line of any song.",
+  "Change your group nickname for one hour.",
+  "Send a compliment to the last person who messaged you.",
+  "Type your name with your eyes closed.",
+  "Send the fifth photo in your gallery.",
+  "Describe the person above you in three words.",
+];
+
+const JOKES = [
+  "Why do programmers prefer dark mode? Because light attracts bugs.",
+  "I told my computer I needed a break, and it said: no problem, I will go to sleep.",
+  "There are two hard things in computing: cache invalidation, naming things, and off by one errors.",
+  "Why did the developer go broke? Because they used up all their cache.",
+  "My code does not have bugs, it has randomly generated features.",
+  "Why was the JavaScript developer sad? Because they did not know how to null their feelings.",
+  "A SQL query walks into a bar, walks up to two tables and asks: may I join you?",
+];
+
+const MEMES = [
+  "me: I will fix this one small thing\nthe codebase: *opens 40 files*",
+  "nobody: \nmy brain at 3am: remember that thing you said in 2019",
+  "working code: exists\nexplanation of why it works: does not exist",
+  "deadline: tomorrow\nme: starts a new side project",
+  "tests passing locally\ntests in production: hold my coffee",
+  "sudo make me a sandwich\nerror: sandwich not found",
+];
+
+function pickFrom(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+async function truthDareCommand(message, env, chatId, kind) {
+  const list = kind === "dare" ? DARE_PROMPTS : TRUTH_PROMPTS;
+  const label = kind === "dare" ? "Dare" : "Truth";
+  await tg.sendMessage(env, chatId, `<b>${label}</b>\n${escapeHtml(pickFrom(list))}`, {
+    parse_mode: "HTML",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "Another truth", callback_data: "td:truth" },
+          { text: "Another dare", callback_data: "td:dare" },
+        ],
+      ],
+    },
+    ...replyParams(message),
+  });
+}
+
+async function memeCommand(message, env, chatId) {
+  await tg.sendMessage(env, chatId, escapeHtml(pickFrom(MEMES)), {
+    reply_markup: { inline_keyboard: [[{ text: "Another one", callback_data: "jk:meme" }]] },
+    ...replyParams(message),
+  });
+}
+
+async function jokeCommand(message, env, chatId) {
+  await tg.sendMessage(env, chatId, escapeHtml(pickFrom(JOKES)), {
+    reply_markup: { inline_keyboard: [[{ text: "Another joke", callback_data: "jk:joke" }]] },
+    ...replyParams(message),
+  });
+}
+
+function shipScore(a, b) {
+  const key = [String(a).toLowerCase(), String(b).toLowerCase()].sort().join("+");
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) hash = (hash * 31 + key.charCodeAt(i)) % 100000;
+  return hash % 101;
+}
+
+async function shipCommand(message, env, chatId, args) {
+  let first = "";
+  let second = "";
+  const reply = message.reply_to_message && message.reply_to_message.from;
+  if (reply) {
+    first = displayName(message.from);
+    second = displayName(reply);
+  } else if (args && args.includes("|")) {
+    const parts = args.split("|").map((p) => p.trim()).filter(Boolean);
+    if (parts.length < 2) {
+      await tg.sendMessage(env, chatId, "Use: ship name | name (or reply to a member with ship).", replyParams(message));
+      return;
+    }
+    [first, second] = parts;
+  } else {
+    await tg.sendMessage(env, chatId, "Use: ship name | name (or reply to a member with ship).", replyParams(message));
+    return;
+  }
+  const score = shipScore(first, second);
+  const note =
+    score > 85 ? "Made for each other." :
+    score > 60 ? "Good match." :
+    score > 35 ? "There is something there." :
+    score > 15 ? "Rough start, but who knows." :
+    "Run.";
+  await tg.sendMessage(env, chatId, `${first} + ${second} = ${score}%\n${note}`, replyParams(message));
+}
+
+// --- batch 3: weather, crypto, shorten, userinfo, serverinfo -----------------
+const COIN_IDS = {
+  btc: "bitcoin",
+  eth: "ethereum",
+  sol: "solana",
+  doge: "dogecoin",
+  xrp: "ripple",
+  ada: "cardano",
+  bnb: "binancecoin",
+  ton: "the-open-network",
+  trx: "tron",
+  ltc: "litecoin",
+};
+
+async function weatherCommand(message, env, chatId, city) {
+  if (!city) {
+    await tg.sendMessage(env, chatId, "Which city? e.g. weather Cairo", replyParams(message));
+    return;
+  }
+  try {
+    const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`);
+    const geo = await geoRes.json();
+    const place = geo && Array.isArray(geo.results) ? geo.results[0] : null;
+    if (!place) {
+      await tg.sendMessage(env, chatId, `I could not find a place called ${city}.`, replyParams(message));
+      return;
+    }
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&timezone=auto`;
+    const res = await fetch(url);
+    const data = await res.json();
+    const cur = data && data.current ? data.current : null;
+    if (!cur) {
+      await tg.sendMessage(env, chatId, "The weather service did not answer. Try again in a minute.", replyParams(message));
+      return;
+    }
+    const where = [place.name, place.country].filter(Boolean).join(", ");
+    await tg.sendMessage(
+      env,
+      chatId,
+      `Weather in ${where}: ${cur.temperature_2m}\u00b0C, humidity ${cur.relative_humidity_2m}%, wind ${cur.wind_speed_10m} km/h.`,
+      replyParams(message)
+    );
+  } catch {
+    await tg.sendMessage(env, chatId, "The weather service did not answer. Try again in a minute.", replyParams(message));
+  }
+}
+
+async function cryptoCommand(message, env, chatId, symbol) {
+  const raw = String(symbol || "").trim().toLowerCase();
+  if (!raw) {
+    await tg.sendMessage(env, chatId, "Which coin? e.g. crypto btc", replyParams(message));
+    return;
+  }
+  const id = COIN_IDS[raw] || raw;
+  try {
+    const res = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=usd&include_24hr_change=true`);
+    const data = await res.json();
+    const row = data && data[id];
+    if (!row || typeof row.usd !== "number") {
+      await tg.sendMessage(env, chatId, `I could not find a price for ${raw}. Try btc, eth, sol, doge, xrp, ada, bnb, ton, trx or ltc.`, replyParams(message));
+      return;
+    }
+    const change = typeof row.usd_24h_change === "number" ? row.usd_24h_change.toFixed(2) : "?";
+    await tg.sendMessage(env, chatId, `${raw.toUpperCase()}: $${row.usd} (24h ${change}%)`, replyParams(message));
+  } catch {
+    await tg.sendMessage(env, chatId, "The price service did not answer. Try again in a minute.", replyParams(message));
+  }
+}
+
+async function shortenCommand(message, env, chatId, args) {
+  const url = String(args || "").trim();
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    await tg.sendMessage(env, chatId, "Send a full link starting with http:// or https://", replyParams(message));
+    return;
+  }
+  try {
+    const res = await fetch(`https://is.gd/create.php?format=simple&url=${encodeURIComponent(url)}`);
+    const text = (await res.text()).trim();
+    if (!/^https?:\/\//i.test(text)) {
+      await tg.sendMessage(env, chatId, "The shortener refused that link.", replyParams(message));
+      return;
+    }
+    await tg.sendMessage(env, chatId, text, replyParams(message));
+  } catch {
+    await tg.sendMessage(env, chatId, "The shortener did not answer. Try again in a minute.", replyParams(message));
+  }
+}
+
+async function userInfoCommand(message, env, chatId) {
+  const target = (message.reply_to_message && message.reply_to_message.from) || message.from;
+  let status = "member";
+  try {
+    const member = await getMember(env, chatId, target.id, tg.getChatMember);
+    if (member && member.status) status = member.status;
+  } catch {
+    status = "unknown";
+  }
+  const eco = await ecoGet(env, chatId);
+  const rec = eco.users[String(target.id)] || { coins: 0 };
+  const lines = [
+    `<b>User info</b>`,
+    `Name: ${escapeHtml(displayName(target))}`,
+    `Id: ${target.id}`,
+    target.username ? `Username: @${escapeHtml(target.username)}` : "Username: none",
+    `Status here: ${escapeHtml(status)}`,
+    `Coins: ${Number(rec.coins || 0)}`,
+  ];
+  await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+}
+
+async function serverInfoCommand(message, env, chatId) {
+  const settings = await getSettings(env, chatId);
+  let members = "?";
+  let admins = "?";
+  try {
+    members = String(await tg.getChatMemberCount(env, chatId));
+  } catch {
+    members = "?";
+  }
+  try {
+    const list = await tg.getChatAdministrators(env, chatId);
+    admins = String(Array.isArray(list) ? list.length : "?");
+  } catch {
+    admins = "?";
+  }
+  const onOff = (flag) => (flag ? "on" : "off");
+  const lines = [
+    `<b>Group info</b>`,
+    `Title: ${escapeHtml(message.chat.title || "private chat")}`,
+    `Id: ${chatId}`,
+    `Members: ${members}`,
+    `Admins: ${admins}`,
+    `Welcome: ${onOff(settings.welcome && settings.welcome.enabled)}`,
+    `Anti-link: ${onOff(settings.antilink && settings.antilink.enabled)}`,
+    `Anti-spam: ${onOff(settings.antispam && settings.antispam.enabled)}`,
+    `Slow mode: ${Number((settings.slowmode && settings.slowmode.seconds) || 0)}s`,
+    `AI: ${onOff(settings.ai && settings.ai.enabled)}`,
+    `Captcha: ${onOff(settings.captcha && settings.captcha.enabled)}`,
+  ];
+  await tg.sendMessage(env, chatId, lines.join("\n"), { parse_mode: "HTML", ...replyParams(message) });
+}
 async function onCommand(message, env, text) {
   const chatId = message.chat.id;
   const parsed = parseCommand(text);
@@ -808,6 +1327,75 @@ async function onCommand(message, env, text) {
     "logs",
     "poll",
   ]);
+  if (name === "daily") {
+    return dailyCommand(message, env, chatId);
+  }
+
+  if (name === "balance" || name === "wallet") {
+    return balanceCommand(message, env, chatId);
+  }
+
+  if (name === "pay") {
+    return payCommand(message, env, chatId, args);
+  }
+
+  if (name === "top") {
+    return topCommand(message, env, chatId);
+  }
+
+  if (name === "ttt") {
+    return tttCommand(message, env, chatId);
+  }
+
+  if (name === "rps") {
+    await tg.sendMessage(env, chatId, "<b>Rock paper scissors</b>\nPick your move.", {
+      parse_mode: "HTML",
+      reply_markup: rpsKeyboard(),
+      ...replyParams(message),
+    });
+    return;
+  }
+
+  if (name === "trivia") {
+    return triviaCommand(message, env, chatId);
+  }
+
+  if (name === "truth" || name === "dare") {
+    return truthDareCommand(message, env, chatId, name);
+  }
+
+  if (name === "meme") {
+    return memeCommand(message, env, chatId);
+  }
+
+  if (name === "joke") {
+    return jokeCommand(message, env, chatId);
+  }
+
+  if (name === "ship") {
+    return shipCommand(message, env, chatId, args);
+  }
+
+  if (name === "weather") {
+    return weatherCommand(message, env, chatId, args);
+  }
+
+  if (name === "crypto") {
+    return cryptoCommand(message, env, chatId, args);
+  }
+
+  if (name === "shorten" || name === "short") {
+    return shortenCommand(message, env, chatId, args);
+  }
+
+  if (name === "userinfo" || name === "whois") {
+    return userInfoCommand(message, env, chatId);
+  }
+
+  if (name === "serverinfo" || name === "groupinfo") {
+    return serverInfoCommand(message, env, chatId);
+  }
+
   if (!adminCommands.has(name)) {
     await tg.sendMessage(env, chatId, "Unknown command. Type /help.", replyParams(message));
     return;
@@ -1831,7 +2419,7 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:", "ttt:", "rps:", "td:", "jk:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -1884,6 +2472,115 @@ async function handleCallback(query, env) {
     await tg.answerCallbackQuery(env, query.id, "Correct! Point for you.");
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, `<b>Quiz</b>\n${escapeHtml(displayName(user))} answered first and earned a point.`, { parse_mode: "HTML" });
+    }
+    return;
+  }
+
+  if (data.startsWith("ttt:")) {
+    const index = Number(data.slice(4));
+    const game = await storeGet(env, `ttg:${chatId}`);
+    if (!game || !Array.isArray(game.board)) {
+      await tg.answerCallbackQuery(env, query.id, "No game running.");
+      return;
+    }
+    const me = query.from || {};
+    const isX = String(me.id) === String(game.x);
+    const isO = game.bot ? false : String(me.id) === String(game.o);
+    if ((game.turn === "X" && !isX) || (game.turn === "O" && !isO)) {
+      await tg.answerCallbackQuery(env, query.id, "Not your turn.");
+      return;
+    }
+    if (!(index >= 0 && index < 9) || game.board[index] !== " ") {
+      await tg.answerCallbackQuery(env, query.id, "That square is taken.");
+      return;
+    }
+    game.board[index] = game.turn;
+    let outcome = tttWinner(game.board);
+    if (!outcome && game.bot && game.board.some((cell) => cell === " ")) {
+      const move = tttBotMove(game.board);
+      if (move >= 0) game.board[move] = "O";
+      outcome = tttWinner(game.board);
+    }
+    await tg.answerCallbackQuery(env, query.id, "Played.");
+    if (outcome) {
+      await storeDel(env, `ttg:${chatId}`);
+      const line = outcome === "draw" ? "It is a draw." : `${outcome === "X" ? game.xName : game.oName} wins!`;
+      if (messageId) {
+        await editMessageSafe(env, chatId, messageId, `<b>Tic tac toe</b>\n${escapeHtml(line)}`, { parse_mode: "HTML" });
+      }
+      return;
+    }
+    game.turn = game.turn === "X" ? "O" : "X";
+    await storePut(env, `ttg:${chatId}`, game, 900);
+    const turnName = game.turn === "X" ? game.xName : game.oName;
+    if (messageId) {
+      await editMessageSafe(
+        env,
+        chatId,
+        messageId,
+        `<b>Tic tac toe</b>\n${escapeHtml(game.xName)} (X) vs ${escapeHtml(game.oName)} (O)\nTurn: ${escapeHtml(turnName)}`,
+        { parse_mode: "HTML", reply_markup: tttKeyboard(game.board) }
+      );
+    }
+    return;
+  }
+
+  if (data.startsWith("rps:")) {
+    const move = data.slice(4);
+    if (!RPS_MOVES.includes(move)) {
+      await tg.answerCallbackQuery(env, query.id, "Pick rock, paper or scissors.");
+      return;
+    }
+    const botMove = pickFrom(RPS_MOVES);
+    await tg.answerCallbackQuery(env, query.id, `Bot picked ${botMove}.`);
+    const me = query.from || {};
+    const verdict = move === botMove ? "Draw." : RPS_BEATS[move] === botMove ? "You win." : "Bot wins.";
+    if (messageId) {
+      await editMessageSafe(
+        env,
+        chatId,
+        messageId,
+        `<b>Rock paper scissors</b>\n${escapeHtml(displayName(me))}: ${move}\nBot: ${botMove}\n${verdict}`,
+        { parse_mode: "HTML", reply_markup: rpsKeyboard() }
+      );
+    }
+    return;
+  }
+
+  if (data.startsWith("td:")) {
+    const kind = data.slice(3) === "dare" ? "dare" : "truth";
+    await tg.answerCallbackQuery(env, query.id, kind === "dare" ? "New dare." : "New truth.");
+    const list = kind === "dare" ? DARE_PROMPTS : TRUTH_PROMPTS;
+    if (messageId) {
+      await editMessageSafe(
+        env,
+        chatId,
+        messageId,
+        `<b>${kind === "dare" ? "Dare" : "Truth"}</b>\n${escapeHtml(pickFrom(list))}`,
+        {
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: "Another truth", callback_data: "td:truth" },
+                { text: "Another dare", callback_data: "td:dare" },
+              ],
+            ],
+          },
+        }
+      );
+    }
+    return;
+  }
+
+  if (data.startsWith("jk:")) {
+    const kind = data.slice(3);
+    await tg.answerCallbackQuery(env, query.id, "Here is another.");
+    const body = kind === "joke" ? pickFrom(JOKES) : pickFrom(MEMES);
+    if (messageId) {
+      await editMessageSafe(env, chatId, messageId, escapeHtml(body), {
+        reply_markup: { inline_keyboard: [[{ text: kind === "joke" ? "Another joke" : "Another one", callback_data: `jk:${kind}` }]] },
+      });
     }
     return;
   }
@@ -2021,4 +2718,4 @@ async function handleCallback(query, env) {
       reply_markup: { inline_keyboard: menuKeyboard("settings", next) },
     });
   }
-    }
+      }
