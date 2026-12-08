@@ -1,0 +1,205 @@
+// settings.js
+// Per-group settings, strikes, the message log used by /summary, and the
+// admin cache. Everything lives in the KV namespace bound as STATE when there
+// is one, and in the isolate's memory otherwise (the bot still works, state
+// just does not survive a restart).
+
+const memory = new Map();
+const logMemory = new Map();
+const logCounter = new Map();
+const adminCache = new Map();
+const seenMemory = new Map();
+
+const DAY = 60 * 60 * 24;
+const SETTINGS_TTL = DAY * 30;
+const LOG_TTL = DAY * 3;
+const LOG_LIMIT = 120;
+const ADMIN_TTL_MS = 5 * 60 * 1000;
+
+export const DEFAULT_SETTINGS = {
+  welcome: {
+    enabled: true,
+    text: "أهلاً {name} في {chat} 👋\nلو محتاج أي حاجة اكتب /help.",
+  },
+  antilink: { enabled: true, allowDomains: [] },
+  antispam: {
+    enabled: true,
+    floodMessages: 6,
+    floodSeconds: 10,
+    blockForwards: true,
+    bannedWords: [],
+  },
+  escalation: { muteAfter: 3, banAfter: 5, muteMinutes: 60 },
+  ai: { enabled: true, replyOnMention: true },
+  log: { enabled: true },
+};
+
+function hasKv(env) {
+  return Boolean(env && env.STATE && typeof env.STATE.get === "function");
+}
+
+async function kvGet(env, key) {
+  if (hasKv(env)) {
+    const raw = await env.STATE.get(key);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return memory.has(key) ? memory.get(key) : null;
+}
+
+async function kvPut(env, key, value, ttlSeconds) {
+  if (hasKv(env)) {
+    await env.STATE.put(key, JSON.stringify(value), ttlSeconds ? { expirationTtl: ttlSeconds } : {});
+    return;
+  }
+  memory.set(key, value);
+}
+
+function mergeSection(base, patch) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch || {})) {
+    out[k] = v;
+  }
+  return out;
+}
+
+export async function getSettings(env, chatId) {
+  const stored = (await kvGet(env, `g:${chatId}`)) || {};
+  const merged = {};
+  for (const [section, defaults] of Object.entries(DEFAULT_SETTINGS)) {
+    merged[section] = mergeSection(defaults, stored[section]);
+  }
+  return merged;
+}
+
+export async function saveSettings(env, chatId, patch) {
+  const current = await getSettings(env, chatId);
+  const next = { ...current };
+  for (const [section, values] of Object.entries(patch || {})) {
+    if (next[section] && typeof next[section] === "object" && !Array.isArray(next[section])) {
+      next[section] = mergeSection(next[section], values);
+    } else {
+      next[section] = values;
+    }
+  }
+  await kvPut(env, `g:${chatId}`, next, SETTINGS_TTL);
+  return next;
+}
+
+export async function getStrikes(env, chatId, userId) {
+  const record = await kvGet(env, `w:${chatId}:${userId}`);
+  return record && typeof record.count === "number" ? record.count : 0;
+}
+
+export async function addStrike(env, chatId, userId) {
+  const count = (await getStrikes(env, chatId, userId)) + 1;
+  await kvPut(env, `w:${chatId}:${userId}`, { count, at: Date.now() }, SETTINGS_TTL);
+  return count;
+}
+
+export async function clearStrikes(env, chatId, userId) {
+  await kvPut(env, `w:${chatId}:${userId}`, { count: 0, at: Date.now() }, SETTINGS_TTL);
+  return 0;
+}
+
+// --- message log for /summary ------------------------------------------------
+
+function logKey(chatId) {
+  return `log:${chatId}`;
+}
+
+function mergeLogs(a, b) {
+  const seen = new Set();
+  const out = [];
+  for (const entry of [...a, ...b]) {
+    if (!entry || typeof entry.text !== "string") continue;
+    const id = `${entry.ts}|${entry.userId || ""}|${entry.text.slice(0, 40)}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(entry);
+  }
+  out.sort((x, y) => (x.ts || 0) - (y.ts || 0));
+  return out.slice(-LOG_LIMIT);
+}
+
+export async function appendLog(env, chatId, entry) {
+  const current = logMemory.get(chatId) || [];
+  current.push(entry);
+  logMemory.set(chatId, current.slice(-LOG_LIMIT));
+
+  const counter = (logCounter.get(chatId) || 0) + 1;
+  logCounter.set(chatId, counter);
+  // Batch KV writes: one flush every ten messages keeps us inside the free tier.
+  if (counter % 10 === 0) {
+    const stored = (await kvGet(env, logKey(chatId))) || [];
+    await kvPut(env, logKey(chatId), mergeLogs(stored, logMemory.get(chatId) || []), LOG_TTL);
+  }
+}
+
+export async function readLog(env, chatId, limit = 100) {
+  const stored = (await kvGet(env, logKey(chatId))) || [];
+  const merged = mergeLogs(stored, logMemory.get(chatId) || []);
+  return merged.slice(-limit);
+}
+
+export async function clearLog(env, chatId) {
+  logMemory.set(chatId, []);
+  logCounter.set(chatId, 0);
+  await kvPut(env, logKey(chatId), [], LOG_TTL);
+}
+
+// --- webhook deduplication ---------------------------------------------------
+
+export async function markOnce(env, id, ttlSeconds = 600) {
+  const key = `seen:${id}`;
+  if (hasKv(env)) {
+    const existing = await env.STATE.get(key);
+    if (existing) return false;
+    await env.STATE.put(key, "1", { expirationTtl: ttlSeconds });
+    return true;
+  }
+  const now = Date.now();
+  for (const [oldKey, at] of seenMemory) {
+    if (now - at > ttlSeconds * 1000) seenMemory.delete(oldKey);
+  }
+  if (seenMemory.has(key)) return false;
+  seenMemory.set(key, now);
+  return true;
+}
+
+// --- admin lookups -----------------------------------------------------------
+
+export async function getMember(env, chatId, userId, getChatMember) {
+  const key = `${chatId}:${userId}`;
+  const hit = adminCache.get(key);
+  const now = Date.now();
+  if (hit && hit.exp > now) return hit.member;
+  try {
+    const member = await getChatMember(env, chatId, userId);
+    adminCache.set(key, { member, exp: now + ADMIN_TTL_MS });
+    return member;
+  } catch {
+    return null;
+  }
+}
+
+export function isAdminMember(member) {
+  if (!member) return false;
+  return member.status === "creator" || member.status === "administrator";
+}
+
+export function invalidateMember(chatId, userId) {
+  adminCache.delete(`${chatId}:${userId}`);
+}
+
+export function resetRuntimeCaches() {
+  memory.clear();
+  logMemory.clear();
+  logCounter.clear();
+  adminCache.clear();
+  seenMemory.clear();
+}
