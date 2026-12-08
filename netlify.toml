@@ -1,0 +1,16 @@
+# The second host: Netlify functions, free plan, no card.
+# See failover/README.md for what each function is and what it needs.
+
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+  # Nothing to build: the functions bundle themselves, the page is static.
+  command = "echo no build step"
+
+[build.environment]
+  NODE_VERSION = "22"
+  # wrangler is a devDependency and only the Worker needs it.
+  NPM_FLAGS = "--omit=dev"
+
+[functions]
+  node_bundler = "esbuild"
