@@ -31,6 +31,8 @@ export const DEFAULT_SETTINGS = {
   },
   escalation: { muteAfter: 3, banAfter: 5, muteMinutes: 60 },
   ai: { enabled: true, replyOnMention: true },
+  rules: { text: "" },
+  captcha: { enabled: true, timeoutSeconds: 120 },
   log: { enabled: true },
 };
 
