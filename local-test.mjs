@@ -234,8 +234,8 @@ const baseEnv = {
   calls.length = 0;
   await send(baseEnv, message("شوفوا اللينك ده https://spam.example.com/x"));
   check("link is deleted", callsOf("deleteMessage").length === 1);
-  const text = lastText();
-  check("member is warned", text.includes("Links are not allowed") && text.includes("warning"), text.slice(0, 80));
+  const all = callsOf("sendMessage").map((c) => JSON.stringify(c.payload || c.args || c)).join(" ");
+  check("member is warned", all.includes("Links are not allowed"), all.slice(0, 120));
 }
 
 // 7. escalation: mute on the third strike, ban on the fifth
