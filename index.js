@@ -139,6 +139,9 @@ function menuText(view, settings) {
       "quiz add question | correct | wrong | wrong - add to the bank",
       "quiz daily 09:00 - one quiz a day (UTC), quiz daily off",
       "points or leaderboard - top 10 and your rank",
+      "game - a word round with streaks (admins), game stop",
+      "challenge set Title | days - weekly challenge (admins), challenge end",
+      "points reset weekly on|off - Monday reset (admins)",
       "",
       "Religious questions are never generated: they come only from the admin bank, word for word.",
     ].join("\n");
@@ -242,6 +245,8 @@ export default {
         await runCaptchaSweep(env).catch(() => {});
         await runSchedules(env).catch(() => {});
         await runDailyQuizzes(env).catch(() => {});
+        await runChallenges(env).catch(() => {});
+        await runWeeklyReset(env).catch(() => {});
       })()
     );
   },
@@ -291,6 +296,11 @@ async function handleMessage(message, env) {
   if (isGroup) {
     const violated = await moderate(message, env);
     if (violated) return;
+  }
+
+  if (isGroup && text && !text.startsWith("/")) {
+    const solved = await checkGuess(env, chatId, message, text).catch(() => false);
+    if (solved) return;
   }
 
   if (isGroup && text) {
@@ -498,7 +508,7 @@ const MODERATION_WORDS = new Set([
 ]);
 const NAKED_WORDS = new Set([
   "start", "help", "id", "settings", "welcome", "antilink", "antispam", "words", "stats",
-  "rules", "report", "ai", "points", "leaderboard",
+  "rules", "report", "ai", "leaderboard",
 ]);
 const FREETEXT_WORDS = new Set([
   "ask", "translate", "setwelcome", "setrules", "allow", "unallow", "addword", "delword",
@@ -522,7 +532,9 @@ function parseCommand(text) {
   if (NAKED_WORDS.has(word)) {
     return args ? null : { name: word, target: null, args: "" };
   }
-  if (word === "quiz") return { name: word, target: null, args };
+  if (word === "quiz" || word === "challenge" || word === "game" || word === "points") {
+    return { name: word, target: null, args };
+  }
   if (FREETEXT_WORDS.has(word)) {
     return args ? { name: word, target: null, args } : null;
   }
@@ -634,6 +646,18 @@ async function onCommand(message, env, text) {
     return;
   }
 
+  if (name === "points" && /^reset\s+weekly/i.test(args)) {
+    if (!(await requireAdmin(message, env))) {
+      await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
+      return;
+    }
+    const current = await getSettings(env, chatId);
+    const on = /\bon\b/i.test(args);
+    await saveSettings(env, chatId, { points: { weeklyReset: on } });
+    await tg.sendMessage(env, chatId, on ? "Points reset every Monday at 00:00 UTC." : "Weekly points reset is off.", replyParams(message));
+    return;
+  }
+
   if (name === "points" || name === "leaderboard") {
     const current = await getSettings(env, chatId);
     await tg.sendMessage(env, chatId, await leaderboardText(env, chatId, message.from && message.from.id, current), { parse_mode: "HTML", ...replyParams(message) });
@@ -699,6 +723,8 @@ async function onCommand(message, env, text) {
     "setrules",
     "schedule",
     "quiz",
+    "challenge",
+    "game",
   ]);
   if (!adminCommands.has(name)) {
     await tg.sendMessage(env, chatId, "Unknown command. Type /help.", replyParams(message));
@@ -716,6 +742,14 @@ async function onCommand(message, env, text) {
   const settings = await getSettings(env, chatId);
 
   switch (name) {
+    case "challenge": {
+      await challengeCommand(message, env, args, settings);
+      return;
+    }
+    case "game": {
+      await gameCommand(message, env, args, settings);
+      return;
+    }
     case "quiz": {
       await quizCommand(message, env, args, settings);
       return;
@@ -1340,6 +1374,150 @@ async function runDailyQuizzes(env) {
   }
 }
 
+
+const GAME_WORDS = [
+  "garden", "planet", "silver", "winter", "rocket", "pencil", "bridge", "island", "forest", "castle",
+  "engine", "dragon", "market", "window", "purple", "bottle", "camera", "monkey", "ticket", "yellow",
+  "hammer", "soccer", "coffee", "dollar", "thunder", "library", "mountain", "hospital", "umbrella", "language",
+];
+
+function scramble(word) {
+  const letters = word.split("");
+  for (let i = letters.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [letters[i], letters[j]] = [letters[j], letters[i]];
+  }
+  const out = letters.join("");
+  return out === word ? scramble(word) : out;
+}
+
+async function challengeCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  const current = settings.challenge || {};
+  if (!args || /^status$/i.test(args)) {
+    if (!current.title) {
+      await tg.sendMessage(env, chatId, "No challenge running. Admins: challenge set Title | days (or | 2026-12-15).", replyParams(message));
+      return;
+    }
+    await tg.sendMessage(env, chatId, `<b>Challenge</b>\n${escapeHtml(current.title)}\nEnds: ${escapeHtml(current.deadline)}\nJoined: ${(current.participants || []).length}`, { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+  if (/^end$/i.test(args)) {
+    await closeChallenge(env, chatId, "ended by an admin");
+    return;
+  }
+  const setMatch = args.match(/^set\s+([\s\S]+?)\s*\|\s*(\d{1,3}|\d{4}-\d{2}-\d{2})$/i);
+  if (!setMatch) {
+    await tg.sendMessage(env, chatId, "Format: challenge set Title | days, or challenge set Title | 2026-12-15, challenge end", replyParams(message));
+    return;
+  }
+  const title = setMatch[1].trim().slice(0, 300);
+  const raw = setMatch[2];
+  const deadline = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ? raw
+    : new Date(Date.now() + Number(raw) * 86400000).toISOString().slice(0, 10);
+  await saveSettings(env, chatId, { challenge: { title, deadline, startedAt: Date.now(), reminded: false, participants: [] } });
+  await tg.sendMessage(env, chatId, `<b>Weekly challenge</b>\n${escapeHtml(title)}\nDeadline: ${deadline}\n\nTap Join to take part.`, {
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: [[{ text: "Join", callback_data: "ch:join" }]] },
+  });
+}
+
+async function closeChallenge(env, chatId, reason) {
+  const settings = await getSettings(env, chatId);
+  const current = settings.challenge || {};
+  if (!current.title) {
+    await tg.sendMessage(env, chatId, "No challenge running.");
+    return;
+  }
+  const names = (current.participants || []).map((p) => p.name).filter(Boolean);
+  await tg.sendMessage(env, chatId, [
+    `<b>Challenge closed</b> (${escapeHtml(reason)})`,
+    escapeHtml(current.title),
+    `Took part: ${names.length}`,
+    ...(names.length ? [escapeHtml(names.slice(0, 40).join(", "))] : []),
+  ].join("\n"), { parse_mode: "HTML" });
+  await saveSettings(env, chatId, { challenge: { title: "", deadline: "", startedAt: 0, reminded: false, participants: [] } });
+}
+
+async function gameCommand(message, env, args, settings) {
+  const chatId = message.chat.id;
+  if (/^stop$/i.test(args)) {
+    if (env.STATE) await env.STATE.delete(`game:${chatId}`);
+    await tg.sendMessage(env, chatId, "Round stopped.", replyParams(message));
+    return;
+  }
+  const word = GAME_WORDS[Math.floor(Math.random() * GAME_WORDS.length)];
+  if (env.STATE) {
+    await env.STATE.put(`game:${chatId}`, JSON.stringify({ answer: word, expiresAt: Date.now() + 5 * 60000 }), { expirationTtl: 600 });
+  }
+  await tg.sendMessage(env, chatId, `Word round: unscramble this word and type it in the group.\n\n<b>${scramble(word).toUpperCase()}</b>\n\nFive minutes. First correct guess earns a point and a streak.`, { parse_mode: "HTML" });
+}
+
+async function checkGuess(env, chatId, message, text) {
+  if (!env.STATE || !text) return false;
+  let game = null;
+  try {
+    game = JSON.parse((await env.STATE.get(`game:${chatId}`)) || "null");
+  } catch {
+    game = null;
+  }
+  if (!game || !game.answer) return false;
+  if (Date.now() > game.expiresAt) {
+    await env.STATE.delete(`game:${chatId}`).catch(() => {});
+    return false;
+  }
+  if (String(text).trim().toLowerCase() !== String(game.answer).toLowerCase()) return false;
+  const user = message.from || {};
+  await env.STATE.delete(`game:${chatId}`).catch(() => {});
+  await addPoint(env, chatId, user.id, displayName(user));
+  const streakKey = `st:${chatId}:${user.id}`;
+  const streak = Number((await env.STATE.get(streakKey)) || 0) + 1;
+  await env.STATE.put(streakKey, String(streak));
+  await tg.sendMessage(env, chatId, `${escapeHtml(displayName(user))} got it: <b>${escapeHtml(game.answer)}</b>. Streak: ${streak}.`, { parse_mode: "HTML" }).catch(() => {});
+  return true;
+}
+
+async function runChallenges(env) {
+  const keys = await kvList(env, "g:");
+  const today = new Date().toISOString().slice(0, 10);
+  for (const key of keys) {
+    const chatId = key.slice(2);
+    const settings = await getSettings(env, chatId);
+    const c = settings.challenge || {};
+    if (!c.title) continue;
+    if (c.deadline && today > c.deadline) {
+      await closeChallenge(env, chatId, "deadline reached").catch(() => {});
+      continue;
+    }
+    if (!c.reminded && c.startedAt) {
+      const total = new Date(`${c.deadline}T00:00:00Z`).getTime() - c.startedAt;
+      if (total > 0 && Date.now() - c.startedAt >= total / 2) {
+        await tg.sendMessage(env, chatId, `<b>Challenge reminder</b>\n${escapeHtml(c.title)}\nDeadline: ${escapeHtml(c.deadline)}\nJoined so far: ${(c.participants || []).length}`, { parse_mode: "HTML" }).catch(() => {});
+        await saveSettings(env, chatId, { challenge: { reminded: true } });
+      }
+    }
+  }
+}
+
+async function runWeeklyReset(env) {
+  const keys = await kvList(env, "g:");
+  const now = new Date();
+  const stamp = `${now.toISOString().slice(0, 10)}`;
+  const monday = now.getUTCDay() === 1;
+  for (const key of keys) {
+    const chatId = key.slice(2);
+    const settings = await getSettings(env, chatId);
+    if (!settings.points || !settings.points.weeklyReset) continue;
+    if (!monday || settings.points.lastReset === stamp) continue;
+    for (const pkey of await kvList(env, `p:${chatId}:`)) {
+      await env.STATE.delete(pkey).catch(() => {});
+    }
+    await saveSettings(env, chatId, { points: { lastReset: stamp } });
+    await tg.sendMessage(env, chatId, "Weekly points reset. New week, new leaderboard.").catch(() => {});
+  }
+}
+
 async function handleCallback(query, env) {
   const data = (query && query.data) || "";
   const chatId = query && query.message ? query.message.chat.id : null;
@@ -1348,6 +1526,25 @@ async function handleCallback(query, env) {
 
   if (!chatId || !(data.startsWith("set:") || data.startsWith("menu:"))) {
     await tg.answerCallbackQuery(env, query.id);
+    return;
+  }
+
+  if (data === "ch:join") {
+    const settings = await getSettings(env, chatId);
+    const current = settings.challenge || {};
+    if (!current.title) {
+      await tg.answerCallbackQuery(env, query.id, "No challenge running.");
+      return;
+    }
+    const user = query.from || {};
+    const list = Array.isArray(current.participants) ? current.participants : [];
+    if (list.some((p) => String(p.id) === String(user.id))) {
+      await tg.answerCallbackQuery(env, query.id, "You are already in.");
+      return;
+    }
+    list.push({ id: user.id, name: displayName(user) });
+    await saveSettings(env, chatId, { challenge: { participants: list.slice(-500) } });
+    await tg.answerCallbackQuery(env, query.id, "You are in.");
     return;
   }
 
@@ -1456,4 +1653,4 @@ async function handleCallback(query, env) {
       })
       .catch(() => {});
   }
-      }
+    }
