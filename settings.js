@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS = {
   rep: { enabled: true },
   captcha: { enabled: false, timeoutSeconds: 120, offByDefault: false },
   log: { enabled: true },
+  fsub: { channel: "" },
   lang: "en",
 };
 

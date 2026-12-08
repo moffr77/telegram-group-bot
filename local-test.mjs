@@ -66,7 +66,9 @@ function startMockTelegram() {
 
         let result = { message_id: calls.length, chat: { id: payload.chat_id }, date: 0 };
         if (method === "getMe") result = { id: BOT_ID, is_bot: true, username: "test_group_bot", first_name: "Test" };
-        if (method === "getChatMember") {
+        if (method === "getChatMember" && String(payload.chat_id) === "@nope" && payload.user_id !== ADMIN_ID) {
+          result = { status: "left", user: { id: payload.user_id, is_bot: false, first_name: "Member" } };
+        } else if (method === "getChatMember") {
           const isAdmin = payload.user_id === ADMIN_ID;
           result = {
             status: isAdmin ? "administrator" : "member",
@@ -685,6 +687,69 @@ if (!OFFLINE) {
   await send(baseEnv, message("poll Best day? | Friday | Saturday", { from: { id: ADMIN_ID, first_name: "Admin" } }));
   const poll = callsOf("sendPoll").pop();
   check("poll posts a native poll", Boolean(poll) && poll.payload.options.length === 2, poll ? JSON.stringify(poll.payload.options) : "none");
+
+  // fsub: members outside the required channel are deleted and asked to join
+  calls.length = 0;
+  await send(baseEnv, message("fsub @nope", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("fsub is set by an admin", lastText().includes("@nope"), lastText().slice(0, 60));
+  calls.length = 0;
+  await send(baseEnv, message("hello everyone", { from: { id: MEMBER_ID + 5, first_name: "Outsider" } }));
+  check("fsub deletes a message from a non-member", callsOf("deleteMessage").length >= 1 && lastText().includes("@nope"), lastText().slice(0, 60));
+  calls.length = 0;
+  await send(baseEnv, message("hello again", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  check("fsub never touches an admin", callsOf("deleteMessage").length === 0);
+  await send(baseEnv, message("fsub off", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  calls.length = 0;
+  await send(baseEnv, message("fsub @nope", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("fsub is refused for a member", callsOf("deleteMessage").length === 0 && !lastText().includes("must join"), lastText().slice(0, 60));
+
+  // export_users: admin gets a csv document
+  calls.length = 0;
+  await send(baseEnv, message("export_users", { from: { id: ADMIN_ID, first_name: "Admin" } }));
+  const exported = callsOf("sendDocument").pop();
+  check("export_users sends a csv to an admin", Boolean(exported) && exported.raw.includes("user_id,xp,level"), exported ? "doc" : lastText().slice(0, 50));
+  calls.length = 0;
+  await send(baseEnv, message("export_users", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("export_users refuses a member", callsOf("sendDocument").length === 0);
+
+  // referral link and a counted start
+  calls.length = 0;
+  await send(baseEnv, message("referral", { from: { id: MEMBER_ID, first_name: "Member" } }));
+  check("referral gives a link", lastText().includes(`start=ref_${MEMBER_ID}`), lastText().slice(0, 70));
+
+  // maintenance and broadcast belong to the owner's private chat only
+  {
+    const OWNER = 4242;
+    const ownerEnv = { ...baseEnv, OWNER_CHAT: String(OWNER), STATE: makeKv() };
+    const dm = (text, id = OWNER) => {
+      const u = message(text, { from: { id, first_name: "Owner" } });
+      u.message.chat = { id, type: "private" };
+      return u;
+    };
+    calls.length = 0;
+    await send(ownerEnv, dm("maintenance on"));
+    check("the owner switches maintenance on", lastText().includes("on"), lastText().slice(0, 40));
+    calls.length = 0;
+    await send(ownerEnv, message("referral", { from: { id: MEMBER_ID, first_name: "Member" } }));
+    check("a member's command waits during maintenance", lastText().includes("maintenance"), lastText().slice(0, 60));
+    calls.length = 0;
+    await send(ownerEnv, dm("referral"));
+    check("the owner is not blocked by maintenance", lastText().includes("start=ref_"), lastText().slice(0, 60));
+    await send(ownerEnv, dm("maintenance off"));
+    calls.length = 0;
+    await send(ownerEnv, dm("broadcast hello groups", MEMBER_ID));
+    check("a member cannot broadcast", calls.filter((c) => c.method === "sendMessage").length === 0);
+    calls.length = 0;
+    await send(ownerEnv, dm("broadcast hello groups"));
+    check("the owner broadcast reports how many groups", lastText().includes("Broadcast done"), lastText().slice(0, 60));
+    calls.length = 0;
+    const friend = dm("/start ref_" + MEMBER_ID, 7001);
+    await send(ownerEnv, friend);
+    await send(ownerEnv, friend);
+    calls.length = 0;
+    await send(ownerEnv, message("referral", { from: { id: MEMBER_ID, first_name: "Member" } }));
+    check("a referral is counted once", lastText().includes("joined through it: 1"), lastText().slice(0, 100));
+  }
 
   calls.length = 0;
   await send(baseEnv, message("suggest Add a rules channel", { from: { id: MEMBER_ID, first_name: "Member" } }));

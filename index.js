@@ -90,6 +90,7 @@ const HELP_TEXT = [
   "Files: pdf_chat (reply to a PDF) · exif (reply to a photo) · burn (text that deletes itself) · fake_id · tempmail check",
   "Extras: filter add trigger | reply · role add 5 Regular · note save name | text · raid threshold 20 · dashboard · settings export",
   "Tell the admin: feedback <your message>",
+  "Invites and admin: referral · fsub @channel · export_users",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
@@ -530,7 +531,7 @@ export default {
           } catch {
             payload = {};
           }
-          if (/^(sendMessage|editMessageText|sendPhoto|sendVoice|sendAudio|answerCallbackQuery)$/.test(method)) {
+          if (/^(sendMessage|editMessageText|sendPhoto|sendVoice|sendAudio|sendDocument|answerCallbackQuery)$/.test(method)) {
             captured.push({
               method,
               text: payload.text || payload.caption || "",
@@ -694,6 +695,20 @@ async function handleMessage(message, env) {
 
   // A short plain message while a game is running is a move, not a question.
   if (text && from.id && !from.is_bot && (await games2Live(message, env, text))) return;
+
+  if (isGroup && from.id && !from.is_bot) {
+    const gate = (await getSettings(env, chatId)).fsub;
+    if (gate && gate.channel && !(await inRequiredChannel(env, gate.channel, from.id))) {
+      const member = await getMember(env, chatId, from.id, tg.getChatMember);
+      if (!isAdminMember(member)) {
+        await tg.deleteMessage(env, chatId, message.message_id).catch(() => {});
+        if (await markOnce(env, `fs:${chatId}:${from.id}`, 60)) {
+          await tg.sendMessage(env, chatId, `${escapeHtml(displayName(from))}, join ${escapeHtml(gate.channel)} first, then you can write here.`, { parse_mode: "HTML" }).catch(() => {});
+        }
+        return;
+      }
+    }
+  }
 
   if (isGroup) {
     const violated = await moderate(message, env);
@@ -1020,6 +1035,7 @@ const OPTIONAL_WORDS = new Set([
   "news", "stock", "recipe", "lyrics", "podcast", "anime", "steam", "nasa", "quake",
   "holiday", "sun", "distance", "map", "arxiv", "periodic", "ebook", "github", "graph",
   "imagine", "vision", "ocr",
+  "broadcast", "maintenance", "fsub", "referral", "export_users",
   "flag", "logo", "mathduel", "hangman", "wordchain",
   "pdf_chat", "exif", "burn", "fake_id", "tempmail",
 ]);
@@ -3588,6 +3604,146 @@ async function runVoiceAnnouncements(env) {
   }
 }
 
+
+// --- owner and group extras ---------------------------------------------------
+
+function isOwner(env, message) {
+  const owner = String((env && env.OWNER_CHAT) || "");
+  return Boolean(owner) && String((message.from || {}).id) === owner && message.chat.type === "private";
+}
+
+// Maintenance is one KV flag, read at most once a minute per isolate.
+const maintMemo = { at: 0, on: false };
+async function maintenanceOn(env) {
+  if (Date.now() - maintMemo.at < 60000) return maintMemo.on;
+  const stored = await storeGet(env, "maint").catch(() => null);
+  maintMemo.at = Date.now();
+  maintMemo.on = Boolean(stored && stored.on);
+  return maintMemo.on;
+}
+
+// Membership in the required channel, remembered for five minutes. An error
+// counts as a member: a flaky check must never mute a whole group.
+const fsubMemo = new Map();
+async function inRequiredChannel(env, channel, userId) {
+  const key = `${channel}:${userId}`;
+  const hit = fsubMemo.get(key);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.ok;
+  let ok = true;
+  try {
+    const member = await tg.getChatMember(env, channel, userId);
+    ok = Boolean(member) && !/^(left|kicked)$/.test(String(member.status || ""));
+  } catch {
+    return true;
+  }
+  if (fsubMemo.size > 2000) fsubMemo.clear();
+  fsubMemo.set(key, { at: Date.now(), ok });
+  return ok;
+}
+
+async function extrasCommand(name, message, env, args) {
+  const chatId = message.chat.id;
+  const isGroup = message.chat.type === "group" || message.chat.type === "supergroup";
+  const lang = await chatLang(env, chatId);
+
+  if (name === "maintenance") {
+    if (!isOwner(env, message)) return true;
+    const value = String(args || "").trim().toLowerCase();
+    if (value !== "on" && value !== "off") {
+      await tg.sendMessage(env, chatId, `Maintenance: ${(await maintenanceOn(env)) ? "on" : "off"}\nSwitch it with maintenance on or maintenance off.`);
+      return true;
+    }
+    await storePut(env, "maint", { on: value === "on" });
+    maintMemo.at = Date.now();
+    maintMemo.on = value === "on";
+    await tg.sendMessage(env, chatId, `Maintenance: ${value}.`);
+    return true;
+  }
+
+  if (name === "broadcast") {
+    if (!isOwner(env, message)) return true;
+    const text = String(args || "").trim();
+    if (!text) {
+      await tg.sendMessage(env, chatId, "Usage: broadcast <text>. It goes to every group the bot is in, never to private chats.");
+      return true;
+    }
+    listCache.delete("chat:"); // a broadcast is rare: count the groups as they are now
+    const keys = await kvList(env, "chat:");
+    listCache.delete("chat:");
+    const groups = keys.map((k) => k.slice("chat:".length)).filter((id) => id.startsWith("-")).slice(0, 200);
+    let sent = 0;
+    let failed = 0;
+    for (const id of groups) {
+      const ok = await tg.sendMessage(env, id, escapeHtml(text.slice(0, 3500)), { parse_mode: "HTML" }).then(() => true, () => false);
+      if (ok) sent += 1;
+      else failed += 1;
+    }
+    await tg.sendMessage(env, chatId, `Broadcast done: ${sent} groups reached, ${failed} failed.`);
+    return true;
+  }
+
+  if (name === "fsub") {
+    if (!isGroup) {
+      await tg.sendMessage(env, chatId, "These commands only work inside groups.", replyParams(message));
+      return true;
+    }
+    if (!(await requireAdmin(message, env))) {
+      await tg.sendMessage(env, chatId, t(lang, "err.admins"), replyParams(message));
+      return true;
+    }
+    const value = String(args || "").trim();
+    if (/^off$/i.test(value)) {
+      await saveSettings(env, chatId, { fsub: { channel: "" } });
+      await tg.sendMessage(env, chatId, "Required channel: off.", replyParams(message));
+      return true;
+    }
+    if (!/^@[A-Za-z0-9_]{4,}$/.test(value)) {
+      const current = (await getSettings(env, chatId)).fsub.channel;
+      await tg.sendMessage(env, chatId, `Required channel: ${current ? escapeHtml(current) : "off"}\nSet it with fsub @channelname, turn it off with fsub off. The bot must be an admin of that channel.`, replyParams(message));
+      return true;
+    }
+    try {
+      const me = await botInfo(env);
+      await tg.getChatMember(env, value, me.id);
+    } catch {
+      await tg.sendMessage(env, chatId, "I cannot see that channel. Add me to it as an admin first, then try again.", replyParams(message));
+      return true;
+    }
+    await saveSettings(env, chatId, { fsub: { channel: value } });
+    await tg.sendMessage(env, chatId, `Members must join ${escapeHtml(value)} before they can write here.`, replyParams(message));
+    return true;
+  }
+
+  if (name === "referral") {
+    const me = await botInfo(env);
+    const uid = (message.from || {}).id;
+    const count = Number((await storeGet(env, `ref:${uid}`)) || 0);
+    await tg.sendMessage(env, chatId, `Your invite link: https://t.me/${me.username}?start=ref_${uid}\nPeople who joined through it: ${count}`, replyParams(message));
+    return true;
+  }
+
+  if (name === "export_users") {
+    if (!isGroup) {
+      await tg.sendMessage(env, chatId, "These commands only work inside groups.", replyParams(message));
+      return true;
+    }
+    if (!(await requireAdmin(message, env))) {
+      await tg.sendMessage(env, chatId, t(lang, "err.admins"), replyParams(message));
+      return true;
+    }
+    const keys = (await kvList(env, `xp:${chatId}:`)).slice(0, 5000);
+    const rows = ["user_id,xp,level"];
+    for (const key of keys) {
+      const xp = Number((await env.STATE.get(key)) || 0);
+      rows.push(`${key.split(":")[2]},${xp},${levelFor(xp)}`);
+    }
+    const bytes = new TextEncoder().encode(rows.join("\n") + "\n");
+    await tg.sendDocumentBytes(env, chatId, bytes, { filename: "members.csv", caption: `${keys.length} members` });
+    return true;
+  }
+  return false;
+}
+
 async function onCommand(message, env, text) {
   const chatId = message.chat.id;
   const parsed = parseCommand(text);
@@ -3595,6 +3751,29 @@ async function onCommand(message, env, text) {
 
   const { name, args } = parsed;
   const isGroup = message.chat.type === "group" || message.chat.type === "supergroup";
+
+  if (name !== "maintenance" && (await maintenanceOn(env)) && !isOwner(env, message)) {
+    if (await markOnce(env, `mt:${chatId}`, 120)) {
+      await tg.sendMessage(env, chatId, "The bot is under maintenance for a little while. Back soon.", replyParams(message)).catch(() => {});
+    }
+    return;
+  }
+
+  if (["broadcast", "maintenance", "fsub", "referral", "export_users"].includes(name)) {
+    if (await extrasCommand(name, message, env, args)) return;
+  }
+
+  if (name === "start" && /^ref_\d+$/.test(args) && !isGroup && message.from) {
+    const referrer = args.slice(4);
+    if (referrer !== String(message.from.id) && (await markOnce(env, `refd:${message.from.id}`, 3600).catch(() => true))) {
+      const seen = await storeGet(env, `refd:${message.from.id}`);
+      if (!seen) {
+        await storePut(env, `refd:${message.from.id}`, referrer);
+        const n = Number((await storeGet(env, `ref:${referrer}`)) || 0);
+        await storePut(env, `ref:${referrer}`, n + 1);
+      }
+    }
+  }
 
   if (name === "start") {
     const lang = await chatLang(env, chatId);

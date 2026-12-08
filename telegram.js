@@ -248,6 +248,16 @@ async function upload(env, method, chatId, bytes, { field, filename, mimeType, e
   return data.result;
 }
 
+export function sendDocumentBytes(env, chatId, bytes, options = {}) {
+  const { filename = "export.csv", mimeType = "text/csv", caption } = options;
+  return upload(env, "sendDocument", chatId, bytes, {
+    field: "document",
+    filename,
+    mimeType,
+    extra: { caption: caption ? String(caption).slice(0, 900) : "" },
+  });
+}
+
 export function sendAudio(env, chatId, bytes, options = {}) {
   const { filename = "announcement.mp3", mimeType = "audio/mpeg", title, caption, replyTo } = options;
   return upload(env, "sendAudio", chatId, bytes, {
