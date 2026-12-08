@@ -55,6 +55,13 @@ const HELP_TEXT = [
   "/addword word - add a banned word",
   "/words - banned words",
   "/setlimits mute=3 ban=5 minutes=60",
+  "/clear 50 - delete recent messages (asks first)",
+  "/lock /unlock - freeze or unfreeze the group",
+  "/slowmode 10 - one message per member every N seconds",
+  "/logs set -1001234567890 | /logs off",
+  "/poll Question | option | option",
+  "",
+  "Member commands: /rank /rep /suggest /ticket /remind 1h text /points /quiz",
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
@@ -247,6 +254,7 @@ export default {
         await runDailyQuizzes(env).catch(() => {});
         await runChallenges(env).catch(() => {});
         await runWeeklyReset(env).catch(() => {});
+        await runReminders(env).catch(() => {});
       })()
     );
   },
@@ -284,7 +292,16 @@ async function handleMessage(message, env) {
   const from = message.from || {};
 
   if (Array.isArray(message.new_chat_members) && message.new_chat_members.length) {
+    for (const member of message.new_chat_members) {
+      if (member.is_bot) continue;
+      await logEvent(env, chatId, `Join: ${escapeHtml(displayName(member))}`).catch(() => {});
+    }
     return onJoin(message, env);
+  }
+
+  if (Array.isArray(message.left_chat_member) && message.left_chat_member) {
+    await logEvent(env, chatId, `Leave: ${escapeHtml(displayName(message.left_chat_member))}`).catch(() => {});
+    return;
   }
 
   const text = typeof message.text === "string" ? message.text : typeof message.caption === "string" ? message.caption : "";
@@ -301,6 +318,29 @@ async function handleMessage(message, env) {
   if (isGroup && text && !text.startsWith("/")) {
     const solved = await checkGuess(env, chatId, message, text).catch(() => false);
     if (solved) return;
+  }
+
+  if (isGroup && text) {
+    const groupSettings = await getSettings(env, chatId);
+    const slow = Number((groupSettings.slowmode && groupSettings.slowmode.seconds) || 0);
+    if (slow > 0 && message.from && !message.from.is_bot) {
+      const member = await getMember(env, chatId, message.from.id, tg.getChatMember);
+      if (!isAdminMember(member)) {
+        const key = `${chatId}:${message.from.id}`;
+        const last = lastMessageAt.get(key) || 0;
+        const now = Date.now();
+        if (now - last < slow * 1000) {
+          await tg.deleteMessage(env, chatId, message.message_id).catch(() => {});
+          const warned = await markOnce(env, `sm:${key}`, slow);
+          if (warned) {
+            await tg.sendMessage(env, chatId, `${escapeHtml(displayName(message.from))}, slow mode is on: one message every ${slow} seconds.`, { parse_mode: "HTML" }).catch(() => {});
+          }
+          return;
+        }
+        lastMessageAt.set(key, now);
+      }
+    }
+    await awardXp(env, chatId, message.from || {}, groupSettings).catch(() => {});
   }
 
   if (isGroup && text) {
@@ -508,9 +548,10 @@ const MODERATION_WORDS = new Set([
 ]);
 const NAKED_WORDS = new Set([
   "start", "help", "id", "settings", "welcome", "antilink", "antispam", "words", "stats",
-  "rules", "report", "ai", "leaderboard",
+  "rules", "report", "ai", "leaderboard", "lock", "unlock", "ticket", "rank", "rep",
 ]);
 const FREETEXT_WORDS = new Set([
+  "clear", "slowmode", "logs", "poll", "suggest", "remind",
   "ask", "translate", "setwelcome", "setrules", "allow", "unallow", "addword", "delword",
   "setflood", "setlimits", "model", "summary", "schedule",
 ]);
@@ -669,6 +710,41 @@ async function onCommand(message, env, text) {
     return;
   }
 
+  if (name === "rank") {
+    await tg.sendMessage(env, chatId, await rankText(env, chatId, message.from || {}), { parse_mode: "HTML", ...replyParams(message) });
+    return;
+  }
+
+  if (name === "rep") {
+    await giveRep(message, env);
+    return;
+  }
+
+  if (name === "ticket") {
+    await openTicket(message, env);
+    return;
+  }
+
+  if (name === "suggest") {
+    if (!args) {
+      await tg.sendMessage(env, chatId, "Type your suggestion after the command.", replyParams(message));
+      return;
+    }
+    const sent = await tg.sendMessage(env, chatId, `<b>Suggestion</b>\n${escapeHtml(args.slice(0, 600))}\n\nby ${escapeHtml(displayName(message.from || {}))}`, {
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: [[{ text: "Yes (0)", callback_data: "sg:y" }, { text: "No (0)", callback_data: "sg:n" }]] },
+    });
+    if (sent && sent.message_id && env.STATE) {
+      await env.STATE.put(`sg:${chatId}:${sent.message_id}`, JSON.stringify({ y: [], n: [] }), { expirationTtl: 7 * 86400 });
+    }
+    return;
+  }
+
+  if (name === "remind") {
+    await addReminder(message, env, args);
+    return;
+  }
+
   if (name === "summary") {
     if (!(await requireAdmin(message, env))) {
       await tg.sendMessage(env, chatId, "This command is for admins only.", replyParams(message));
@@ -725,6 +801,12 @@ async function onCommand(message, env, text) {
     "quiz",
     "challenge",
     "game",
+    "clear",
+    "lock",
+    "unlock",
+    "slowmode",
+    "logs",
+    "poll",
   ]);
   if (!adminCommands.has(name)) {
     await tg.sendMessage(env, chatId, "Unknown command. Type /help.", replyParams(message));
@@ -752,6 +834,74 @@ async function onCommand(message, env, text) {
     }
     case "quiz": {
       await quizCommand(message, env, args, settings);
+      return;
+    }
+    case "clear": {
+      const count = Math.min(100, Math.max(1, Number(args) || 50));
+      await tg.sendMessage(env, chatId, `Delete the last ${count} messages? This cannot be undone.`, {
+        reply_markup: { inline_keyboard: [[{ text: `Confirm clear ${count}`, callback_data: `clr:ok:${count}` }, { text: "Cancel", callback_data: "clr:no" }]] },
+      });
+      return;
+    }
+    case "lock": {
+      try {
+        await tg.api(env, "setChatPermissions", { chat_id: chatId, permissions: { can_send_messages: false } });
+        await tg.sendMessage(env, chatId, "Group locked. Only admins can post.", replyParams(message));
+      } catch {
+        await warnRights(env, chatId);
+      }
+      return;
+    }
+    case "unlock": {
+      try {
+        await tg.api(env, "setChatPermissions", {
+          chat_id: chatId,
+          permissions: {
+            can_send_messages: true, can_send_audios: true, can_send_documents: true,
+            can_send_photos: true, can_send_videos: true, can_send_video_notes: true,
+            can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true,
+            can_add_web_page_previews: true, can_invite_users: true,
+          },
+        });
+        await tg.sendMessage(env, chatId, "Group unlocked.", replyParams(message));
+      } catch {
+        await warnRights(env, chatId);
+      }
+      return;
+    }
+    case "slowmode": {
+      const seconds = Math.max(0, Math.min(600, Number(args) || 0));
+      await saveSettings(env, chatId, { slowmode: { seconds } });
+      await tg.sendMessage(env, chatId, seconds ? `Slow mode: one message every ${seconds} seconds.` : "Slow mode off.", replyParams(message));
+      return;
+    }
+    case "logs": {
+      if (!args || /^off$/i.test(args)) {
+        await saveSettings(env, chatId, { logs: { channelId: "" } });
+        await tg.sendMessage(env, chatId, "Logs off.", replyParams(message));
+        return;
+      }
+      const target = args.replace(/^set\s+/i, "").trim();
+      await saveSettings(env, chatId, { logs: { channelId: target } });
+      await tg.sendMessage(env, chatId, `Logs will go to ${escapeHtml(target)}.`, replyParams(message));
+      return;
+    }
+    case "poll": {
+      const parts = args.split("|").map((p) => p.trim()).filter(Boolean);
+      if (parts.length < 3) {
+        await tg.sendMessage(env, chatId, "Format: poll Question | option one | option two", replyParams(message));
+        return;
+      }
+      try {
+        await tg.api(env, "sendPoll", {
+          chat_id: chatId,
+          question: parts[0].slice(0, 300),
+          options: parts.slice(1, 11).map((label) => ({ text: label.slice(0, 100) })),
+          is_anonymous: false,
+        });
+      } catch {
+        await tg.sendMessage(env, chatId, "Telegram refused the poll. Check the question and options.", replyParams(message));
+      }
       return;
     }
     case "settings": {
@@ -1532,13 +1682,156 @@ async function editMessageSafe(env, chatId, messageId, text, extra) {
   }
 }
 
+
+const lastMessageAt = new Map();
+
+function levelFor(xp) {
+  return Math.max(0, Math.floor(Math.sqrt(Math.max(0, xp) / 50)));
+}
+
+function xpForLevel(level) {
+  return level * level * 50;
+}
+
+async function rankText(env, chatId, user) {
+  let xp = 0;
+  let rep = 0;
+  if (env.STATE) {
+    xp = Number((await env.STATE.get(`xp:${chatId}:${user.id}`)) || 0);
+    rep = Number((await env.STATE.get(`rep:${chatId}:${user.id}`)) || 0);
+  }
+  const level = levelFor(xp);
+  const next = xpForLevel(level + 1);
+  const prev = xpForLevel(level);
+  const pct = next > prev ? Math.min(100, Math.round(((xp - prev) / (next - prev)) * 100)) : 0;
+  const filled = Math.round(pct / 10);
+  return [
+    `<b>${escapeHtml(displayName(user))}</b>`,
+    `Level ${level} - ${xp} XP`,
+    `[${"=".repeat(filled)}${"-".repeat(10 - filled)}] ${pct}% to level ${level + 1}`,
+    `Rep: ${rep}`,
+  ].join("\n");
+}
+
+async function awardXp(env, chatId, user, settings) {
+  if (!env.STATE || !settings.xp || settings.xp.enabled === false) return;
+  const key = `xp:${chatId}:${user.id}`;
+  const coolKey = `xpc:${chatId}:${user.id}`;
+  const now = Date.now();
+  const last = Number((await env.STATE.get(coolKey)) || 0);
+  const cooldown = Number(settings.xp.cooldownSeconds || 60) * 1000;
+  if (now - last < cooldown) return;
+  await env.STATE.put(coolKey, String(now), { expirationTtl: 86400 });
+  const current = Number((await env.STATE.get(key)) || 0);
+  await env.STATE.put(key, String(current + Number(settings.xp.perMessage || 5)));
+}
+
+async function giveRep(message, env) {
+  const chatId = message.chat.id;
+  const target = message.reply_to_message && message.reply_to_message.from;
+  if (!target) {
+    await tg.sendMessage(env, chatId, "Reply to the message of the member you want to give rep to.", replyParams(message));
+    return;
+  }
+  const giver = message.from || {};
+  if (String(target.id) === String(giver.id)) {
+    await tg.sendMessage(env, chatId, "You cannot give rep to yourself.", replyParams(message));
+    return;
+  }
+  if (env.STATE) {
+    const guard = `repg:${chatId}:${giver.id}:${target.id}`;
+    if (await env.STATE.get(guard)) {
+      await tg.sendMessage(env, chatId, "You already gave rep to that member today.", replyParams(message));
+      return;
+    }
+    await env.STATE.put(guard, "1", { expirationTtl: 86400 });
+    const key = `rep:${chatId}:${target.id}`;
+    const current = Number((await env.STATE.get(key)) || 0);
+    await env.STATE.put(key, String(current + 1));
+  }
+  await tg.sendMessage(env, chatId, `${escapeHtml(displayName(target))} got rep from ${escapeHtml(displayName(giver))}.`, { parse_mode: "HTML" });
+}
+
+async function openTicket(message, env) {
+  const chat = message.chat;
+  const chatId = chat.id;
+  const user = message.from || {};
+  if (chat.is_forum) {
+    try {
+      const topic = await tg.api(env, "createForumTopic", { chat_id: chatId, name: `ticket ${displayName(user)}`.slice(0, 120) });
+      const link = topic && topic.message_thread_id ? `https://t.me/c/${String(chatId).replace(/^-100/, "")}/${topic.message_thread_id}` : "";
+      await tg.sendMessage(env, chatId, link ? `Ticket opened: ${link}` : "Ticket opened in a new topic.", { reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
+      return;
+    } catch {
+      await tg.sendMessage(env, chatId, "I could not open a topic. I need the Manage Topics permission.", replyParams(message));
+      return;
+    }
+  }
+  try {
+    const invite = await tg.api(env, "createChatInviteLink", { chat_id: chatId, name: `support ${displayName(user)}`.slice(0, 32), member_limit: 1 });
+    await tg.sendMessage(env, user.id, `Support room for ${chat.title || "the group"}: ${invite.invite_link}`).catch(() => {});
+    const admins = await tg.getChatAdministrators(env, chatId).catch(() => []);
+    for (const admin of admins) {
+      if (!admin || !admin.user || admin.user.is_bot) continue;
+      await tg.sendMessage(env, admin.user.id, `Ticket from ${displayName(user)} in ${chat.title || chatId}: ${invite.invite_link}`).catch(() => {});
+    }
+    await tg.sendMessage(env, chatId, "Ticket opened. I sent the details to the admins privately.", replyParams(message));
+  } catch {
+    await tg.sendMessage(env, chatId, "I could not create an invite. I need the Invite Users permission.", replyParams(message));
+  }
+}
+
+async function addReminder(message, env, args) {
+  const chatId = message.chat.id;
+  const match = args.match(/^(\d{1,4})\s*(m|min|h|d)\s+([\s\S]+)$/i);
+  if (!match) {
+    await tg.sendMessage(env, chatId, "Format: remind 1h take the bins (m, h or d).", replyParams(message));
+    return;
+  }
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  const ms = unit.startsWith("m") ? amount * 60000 : unit === "h" ? amount * 3600000 : amount * 86400000;
+  if (!env.STATE) {
+    await tg.sendMessage(env, chatId, "Reminders need the KV namespace.", replyParams(message));
+    return;
+  }
+  const due = Date.now() + ms;
+  const key = `rem:${chatId}:${due}:${message.message_id}`;
+  await env.STATE.put(key, JSON.stringify({ chatId, due, text: match[3].slice(0, 400), by: displayName(message.from || {}) }), { expirationTtl: Math.ceil(ms / 1000) + 3600 });
+  await tg.sendMessage(env, chatId, `Reminder set for ${match[1]}${unit}.`, replyParams(message));
+}
+
+async function runReminders(env) {
+  const keys = await kvList(env, "rem:");
+  const now = Date.now();
+  for (const key of keys) {
+    let entry = null;
+    try {
+      entry = JSON.parse((await env.STATE.get(key)) || "null");
+    } catch {
+      entry = null;
+    }
+    if (!entry) continue;
+    if (entry.due > now) continue;
+    await tg.sendMessage(env, entry.chatId, `Reminder for ${escapeHtml(entry.by || "someone")}: ${escapeHtml(entry.text)}`, { parse_mode: "HTML" }).catch(() => {});
+    await env.STATE.delete(key).catch(() => {});
+  }
+}
+
+async function logEvent(env, chatId, text) {
+  const settings = await getSettings(env, chatId).catch(() => null);
+  const channel = settings && settings.logs && settings.logs.channelId;
+  if (!channel) return;
+  await tg.sendMessage(env, channel, text, { parse_mode: "HTML" }).catch(() => {});
+}
+
 async function handleCallback(query, env) {
   const data = (query && query.data) || "";
   const chatId = query && query.message ? query.message.chat.id : null;
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "cap:", "qz:", "ch:"].some((prefix) => data.startsWith(prefix));
+  const known = ["set:", "menu:", "cap:", "qz:", "ch:", "clr:", "sg:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
     return;
@@ -1591,6 +1884,64 @@ async function handleCallback(query, env) {
     await tg.answerCallbackQuery(env, query.id, "Correct! Point for you.");
     if (messageId) {
       await editMessageSafe(env, chatId, messageId, `<b>Quiz</b>\n${escapeHtml(displayName(user))} answered first and earned a point.`, { parse_mode: "HTML" });
+    }
+    return;
+  }
+
+  if (data.startsWith("clr:")) {
+    const parts = data.split(":");
+    if (parts[1] === "no") {
+      await tg.answerCallbackQuery(env, query.id, "Cancelled.");
+      if (messageId) await tg.deleteMessage(env, chatId, messageId).catch(() => {});
+      return;
+    }
+    const count = Math.min(100, Math.max(1, Number(parts[2]) || 50));
+    const member = query.message.chat.type === "private" ? null : await getMember(env, chatId, userId, tg.getChatMember);
+    if (query.message.chat.type !== "private" && !isAdminMember(member)) {
+      await tg.answerCallbackQuery(env, query.id, "These buttons are for admins only.");
+      return;
+    }
+    await tg.answerCallbackQuery(env, query.id, "Clearing.");
+    let removed = 0;
+    for (let id = messageId; id > messageId - count && id > 0; id -= 1) {
+      try {
+        await tg.deleteMessage(env, chatId, id);
+        removed += 1;
+      } catch {
+        /* already gone or too old */
+      }
+    }
+    await tg.sendMessage(env, chatId, `Cleared ${removed} messages.`).catch(() => {});
+    await logEvent(env, chatId, `Clear: ${removed} messages removed by ${escapeHtml(displayName(query.from || {}))}`);
+    return;
+  }
+
+  if (data.startsWith("sg:")) {
+    const vote = data.slice(3);
+    const key = `sg:${chatId}:${messageId}`;
+    let entry = null;
+    try {
+      entry = env.STATE ? JSON.parse((await env.STATE.get(key)) || "null") : null;
+    } catch {
+      entry = null;
+    }
+    if (!entry) {
+      await tg.answerCallbackQuery(env, query.id, "This suggestion is closed.");
+      return;
+    }
+    const user = query.from || {};
+    entry.y = (entry.y || []).filter((id) => String(id) !== String(user.id));
+    entry.n = (entry.n || []).filter((id) => String(id) !== String(user.id));
+    if (vote === "y") entry.y.push(user.id);
+    else entry.n.push(user.id);
+    if (env.STATE) await env.STATE.put(key, JSON.stringify(entry), { expirationTtl: 7 * 86400 });
+    await tg.answerCallbackQuery(env, query.id, vote === "y" ? "Voted yes." : "Voted no.");
+    if (messageId) {
+      const body = query.message.text || "Suggestion";
+      const base = body.split("\n\nYes (")[0];
+      await editMessageSafe(env, chatId, messageId, `${base}\n\nYes (${entry.y.length}) / No (${entry.n.length})`, {
+        reply_markup: { inline_keyboard: [[{ text: `Yes (${entry.y.length})`, callback_data: "sg:y" }, { text: `No (${entry.n.length})`, callback_data: "sg:n" }]] },
+      });
     }
     return;
   }
@@ -1670,4 +2021,4 @@ async function handleCallback(query, env) {
       reply_markup: { inline_keyboard: menuKeyboard("settings", next) },
     });
   }
-}
+    }
