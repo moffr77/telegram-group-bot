@@ -35,3 +35,10 @@ id = "61c6767af5ae48508594e86509bb86f8"
 # Cron: captcha expiry sweep and scheduled announcements (every minute).
 [triggers]
 crons = ["* * * * *"]
+
+# Workers Logs: invocation logs, console output and uncaught exceptions, kept for
+# seven days. The free plan allows 0.5 GB of ingestion a day, which this bot is
+# nowhere near, and ingestion simply stops at the cap instead of billing.
+[observability]
+enabled = true
+head_sampling_rate = 1
