@@ -23,7 +23,7 @@ import * as tg from "./telegram.js";
 import { statsCard, statsCaption } from "./owner-note.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const FLUSH_MS = 15 * 60 * 1000; // the slowest the day counters may lag, same as the XP buffer
+const FLUSH_MS = 60 * 60 * 1000; // the slowest the day counters may lag: the card is hourly anyway
 const FLUSH_MSGS = 50; // or this many messages, whichever comes first
 const CARD_WINDOW_MIN = 5; // only the first minutes of an hour touch the card key
 const CSV_MAX_USERS = 2000;
