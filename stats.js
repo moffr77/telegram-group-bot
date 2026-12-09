@@ -8,7 +8,8 @@
 //   * a message flushes its own counters right after counting them, but only
 //     when the stored day is older than a few minutes: one read at most every
 //     STALE_MS per isolate, and a write only when there is something new to
-//     merge. The XP flush also calls it, so a busy chat is still bounded;
+//     merge, so a burst of messages costs one write and not one each. The XP
+//     flush also calls it, so a busy chat is still bounded;
 //   * the first time the bot ever sees a user costs one write (their row, so
 //     the export can carry a name). Nothing writes for them again, ever. A new
 //     group costs nothing now: the count rides the next flush.
@@ -27,7 +28,7 @@ import { statsCard, statsCaption } from "./owner-note.js";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FLUSH_MS = 60 * 60 * 1000; // the slowest the day counters may lag: the card is hourly anyway
 const FLUSH_MSGS = 50; // or this many messages, whichever comes first
-const STALE_MS = 3 * 60 * 1000; // a cold isolate flushes if the stored day is this old
+const STALE_MS = 10 * 60 * 1000; // a message flushes if the stored day is this old: the card is hourly, so ten minutes of lag is invisible, and it keeps a chatty day under a hundred flushes
 const CARD_WINDOW_MIN = 5; // only the first minutes of an hour touch the card key
 const CSV_MAX_USERS = 2000;
 
