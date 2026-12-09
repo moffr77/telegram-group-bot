@@ -158,7 +158,7 @@ export function telegramClient({ token, apiBase = "https://api.telegram.org" }) 
 // still does its one job, which is moving the webhook.
 export async function runWatchdog({ cfg, telegram, store, localState, log = () => {}, now = Date.now }) {
   const config = { ...DEFAULT_WATCHDOG, ...cfg };
-  const report = { at: new Date(now()).toISOString(), primary: null, fallback: null, action: "none", reason: "", webhook: null, ok: true };
+  const report = { at: new Date(now()).toISOString(), primary: null, fallback: null, action: "none", reason: "", repair: null, webhook: null, ok: true };
   // The last webhook url that was seen in place, so a setWebhook that leaves
   // Telegram with nothing can be undone in the same run.
   let lastGoodUrl = "";
@@ -266,13 +266,19 @@ export async function runWatchdog({ cfg, telegram, store, localState, log = () =
         try {
           report.webhook = await putWebhook(targetUrl, targetBase);
           report.action = "repair";
-          report.reason = `webhook had drifted to ${drifted}`;
-          log(`watchdog: repaired the webhook back to ${targetUrl}`);
+          report.repair = `repaired from ${drifted}`;
+          // The probe verdict stays in the reason: a repair is an extra event,
+          // not a replacement for what the probes saw.
+          report.reason = `${verdict.reason}; ${report.repair}`;
+          log(`watchdog: repaired the webhook back to ${targetUrl} (${verdict.reason})`);
         } catch (err) {
           // A repair that cannot be made safely is skipped and reported, never
-          // attempted blind: a refused setWebhook would wipe the webhook.
-          report.reason = `left the webhook alone: ${err && err.message}`;
-          log(`watchdog: ${report.reason}`);
+          // attempted blind: a refused setWebhook would wipe the webhook. The
+          // failure count the probes produced stays in the reason, so the log
+          // never reads as if nothing was wrong with the primary.
+          report.repair = `left the webhook alone: ${err && err.message}`;
+          report.reason = `${verdict.reason}; ${report.repair}`;
+          log(`watchdog: ${report.repair} (${verdict.reason})`);
         }
       }
     }

@@ -294,6 +294,18 @@ async function main() {
   const mutesText = mock.state.sends.slice(mutesBefore).map((s) => s.text).join(" ");
   check("the mute survived the switch", /spamming/i.test(mutesText) && /60 min/i.test(mutesText), mutesText.slice(0, 120));
 
+  // A refused repair must not hide what the probes saw. The primary is down,
+  // the webhook has drifted to the fallback, so the watchdog wants to repair it
+  // and has to refuse: the reason must still name the failure count.
+  {
+    const scratch = makeKv({ driver: await fileDriver(fs.mkdtempSync(path.join(os.tmpdir(), "wd-repair-"))), cacheMs: 0 });
+    await scratch.put("wd:state", JSON.stringify({ active: "primary", failures: 0, successes: 0, lastFlipAt: 0, flips: 0 }));
+    mock.state.webhookUrl = `${fallbackBase}/telegram/webhook`;
+    const refused = await runWatchdog({ cfg: { ...cfg, primaryBase: "http://127.0.0.1:9" }, telegram, store: scratch });
+    check("a refused repair still names the failure count", /primary failed 1\/2/i.test(refused.reason), refused.reason);
+    check("a refused repair leaves the webhook where it was", mock.state.webhookUrl === `${fallbackBase}/telegram/webhook`, mock.state.webhookUrl);
+  }
+
   const settingsBefore = mock.state.sends.length;
   await mock.deliver(messageUpdate("/settings"));
   const settingsText = mock.state.sends.slice(settingsBefore).map((s) => s.text).join(" ");
