@@ -1,3 +1,4 @@
+import { indexAdd } from "./kvindex.js";
 // settings.js
 // Per-group settings, strikes, the message log used by /summary, and the
 // admin cache. Everything lives in the KV namespace bound as STATE when there
@@ -145,6 +146,7 @@ export async function saveSettings(env, chatId, patch) {
   }
   await kvPut(env, `g:${chatId}`, next, SETTINGS_TTL);
   storedMemo.delete(String(chatId));
+  await indexAdd(env, `g:${chatId}`);
   return next;
 }
 
