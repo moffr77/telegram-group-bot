@@ -803,11 +803,14 @@ async function handleMessage(message, env) {
 
   const text = typeof message.text === "string" ? message.text : typeof message.caption === "string" ? message.caption : "";
 
-  // Count what the bot sees. Memory only on this path: the counters reach KV
-  // with the XP flush, so a message costs no extra write.
+  // Count what the bot sees. The counters live in memory and are flushed right
+  // after counting, which costs a read at most every few minutes and a write
+  // only when the stored day is older than that.
   {
     const parsedForStats = parseCommand(text);
-    const counted = noteStats(env, message, parsedForStats ? parsedForStats.name : "").catch(() => {});
+    const counted = noteStats(env, message, parsedForStats ? parsedForStats.name : "")
+      .then(() => flushStats(env))
+      .catch(() => {});
     if (ctxRef) ctxRef.waitUntil(counted);
   }
 

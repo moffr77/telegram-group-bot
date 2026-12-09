@@ -742,6 +742,25 @@ if (!OFFLINE) {
     calls.length = 0;
     await send(ownerEnv, dm("maintenance on"));
     check("the owner switches maintenance on", lastText().includes("on"), lastText().slice(0, 40));
+
+    // The counters must reach KV from the message path itself. The cron runs in
+    // its own isolate, so a count that waits for the cron flush dies with the
+    // isolate that counted it - and the card then reads zero forever.
+    {
+      const day = `stats:d:${new Date().toISOString().slice(0, 10)}`;
+      const stored = ownerEnv.STATE._map.get(day);
+      let msgs = 0;
+      try {
+        msgs = JSON.parse(stored || "{}").msgs || 0;
+      } catch {
+        msgs = 0;
+      }
+      check(
+        "a message's counters reach KV without waiting for the cron",
+        Boolean(stored) && msgs >= 1,
+        stored ? `msgs ${msgs}` : "no day record"
+      );
+    }
     calls.length = 0;
     await send(ownerEnv, message("referral", { from: { id: MEMBER_ID, first_name: "Member" } }));
     check("a member's command waits during maintenance", lastText().includes("maintenance"), lastText().slice(0, 60));

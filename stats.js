@@ -5,8 +5,10 @@
 //
 //   * a message only touches isolate memory: today's counters, and the set of
 //     users this isolate has already met;
-//   * the counters reach KV with the same flush the XP buffer already runs, at
-//     most once every thirty minutes, as a delta merged into the stored total;
+//   * a message flushes its own counters right after counting them, but only
+//     when the stored day is older than a few minutes: one read at most every
+//     STALE_MS per isolate, and a write only when there is something new to
+//     merge. The XP flush also calls it, so a busy chat is still bounded;
 //   * the first time the bot ever sees a user costs one write (their row, so
 //     the export can carry a name). Nothing writes for them again, ever. A new
 //     group costs nothing now: the count rides the next flush.
@@ -58,7 +60,7 @@ const mem = {
   seen: new Set(),
   seenGroups: new Set(),
   at: 0,
-  checked: false,
+  checkedAt: 0,
 };
 
 const TOTALS_KEY = "stats:all";
@@ -148,16 +150,16 @@ export async function flushStats(env, force) {
   const now = Date.now();
 
   // A message can land in an isolate that is about to end, and memory dies with
-  // it, so the first flush attempt in an isolate asks the stored day how old it
-  // is: if the last flush is more than a few minutes back, this isolate writes
-  // what it has instead of waiting for the hour. One read per isolate, and at
-  // most one write per burst of activity rather than one per message.
+  // it, so the message path calls this itself: the question is not "have I
+  // looked yet" but "how long ago did I look". One read per STALE_MS per
+  // isolate at most, and a write only when the stored day is older than that,
+  // so a burst of messages costs one write rather than one per message.
   const cheap = force || (mem.at && now - mem.at >= FLUSH_MS) || mem.msgs >= FLUSH_MSGS;
   const day = mem.day;
   let stored = null;
   if (!cheap) {
-    if (mem.checked) return;
-    mem.checked = true;
+    if (mem.checkedAt && now - mem.checkedAt < STALE_MS) return;
+    mem.checkedAt = now;
     stored = await readJson(env, dayKey(day));
     if (now - Number((stored && stored.at) || 0) < STALE_MS) return;
   }
