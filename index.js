@@ -3685,7 +3685,6 @@ async function inRequiredChannel(env, channel, userId) {
 // hour idle.
 
 const akiKey = (chatId) => `aki:${chatId}`;
-const akiMemo = new Map();
 
 const AKI_QUESTIONS = {
   animal: "Is it a living animal?",
@@ -3711,20 +3710,17 @@ const AKI_QUESTIONS = {
 };
 
 async function akinatorLoad(env, chatId) {
-  const game = (await storeGet(env, akiKey(chatId))) || akiMemo.get(String(chatId)) || null;
+  const game = (await storeGet(env, akiKey(chatId))) || null;
   return game && !akinator.isStale(game) ? game : null;
 }
 
 async function akinatorSave(env, chatId, game) {
-  akiMemo.set(String(chatId), game);
   await storePut(env, akiKey(chatId), game, 1800);
 }
 
 async function akinatorClear(env, chatId) {
-  akiMemo.delete(String(chatId));
   // Delete the key: a stored null can still be read back as a live table.
   await storeDel(env, akiKey(chatId)).catch(() => {});
-  await storePut(env, akiKey(chatId), null, 60).catch(() => {});
 }
 
 function akiKeyboard(guessing) {
@@ -3815,23 +3811,19 @@ async function akinatorCommand(message, env, args) {
 // learns who the mafia is. One KV key per chat, gone after half an hour idle.
 
 const mafiaKey = (chatId) => `maf:${chatId}`;
-const mafiaMemo = new Map();
 
 async function mafiaLoad(env, chatId) {
-  const game = (await storeGet(env, mafiaKey(chatId))) || mafiaMemo.get(String(chatId)) || null;
+  const game = (await storeGet(env, mafiaKey(chatId))) || null;
   return game && !mafia.isStale(game) ? game : null;
 }
 
 async function mafiaSave(env, chatId, game) {
-  mafiaMemo.set(String(chatId), game);
   await storePut(env, mafiaKey(chatId), game, 1800);
 }
 
 async function mafiaClear(env, chatId) {
-  mafiaMemo.delete(String(chatId));
   // Delete the key: a stored null can still be read back as a live table.
   await storeDel(env, mafiaKey(chatId)).catch(() => {});
-  await storePut(env, mafiaKey(chatId), null, 60).catch(() => {});
 }
 
 function roleSentence(role) {
@@ -4049,23 +4041,19 @@ async function mafiaCommand(message, env, args) {
 // silence, so an abandoned table can never lock a chat. No AI anywhere.
 
 const unoKey = (chatId) => `uno:${chatId}`;
-const unoMemo = new Map();
 
 async function unoLoad(env, chatId) {
-  const game = (await storeGet(env, unoKey(chatId))) || unoMemo.get(String(chatId)) || null;
+  const game = (await storeGet(env, unoKey(chatId))) || null;
   return game && !uno.isStale(game) ? game : null;
 }
 
 async function unoSave(env, chatId, game) {
-  unoMemo.set(String(chatId), game);
   await storePut(env, unoKey(chatId), game, 1800);
 }
 
 async function unoClear(env, chatId) {
-  unoMemo.delete(String(chatId));
   // Delete the key: a stored null can still be read back as a live table.
   await storeDel(env, unoKey(chatId)).catch(() => {});
-  await storePut(env, unoKey(chatId), null, 60).catch(() => {});
 }
 
 function unoButtons(game) {
