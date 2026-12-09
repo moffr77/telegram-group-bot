@@ -80,25 +80,65 @@ const TEXT_TASKS = {
 // The AI writing commands live in writing.js, where their prompts are not copy.
 Object.assign(TEXT_TASKS, WRITE_TASKS);
 
+// --- message style -----------------------------------------------------------
+// One look for the messages people see most: a bold title line with a single
+// emoji, one thin rule under it, one emoji per line after that, and a blank line
+// between sections. The emoji sit in front of lines the phrase table already
+// translates: the localizer peels a leading emoji and puts it back, so every
+// language keeps its own words and gains the same shape.
+const STYLE_RULE = "──────────";
+const styleTitle = (emoji, text) => `${emoji} <b>${text}</b>`;
+
+const EMOJI = {
+  bot: "🤖", members: "👥", mod: "🛡", group: "⚙️", write: "✍️", write2: "📝", tools: "🧰", focus: "⏱",
+  info: "📰", voice: "🎙", games: "🎮", files: "📄", extras: "✨", tell: "💬", invites: "🔗",
+  cards: "🃏", ggames: "🎲", level: "📊", progress: "📈", togo: "⚡", rank: "🏅", wallet: "🪙",
+  players: "👥",
+  money: "💰", place: "🏆", wait: "⏳", gift: "🎁", join: "▶️", mafia: "🎭", warn: "⚠️", role: "🎖",
+};
+// Puts one marker in front of a line. The marker sits outside the phrase table so the
+// line itself stays the exact string the translations are keyed on.
+const deco = (marker, line) => `${marker} ${line}`;
+// Names and game names stay unmarked: the marker would make a line the audit
+// cannot match against the phrase table in a language that keeps the word.
+const boldTitle = (text) => `<b>${text}</b>`;
+
 const HELP_TEXT = [
-  "<b>Astraea</b>",
-  "Members: help · rules · report · rank · balance · daily · work · summary 20 · transcribe (reply to a voice note) · note <name> · afk · notify on",
-  "Moderation: ban · unban · kick · mute 1h reason · unmute · mutes · bans · warn <id> reason · warns · resetwarns · warn expiry 7 · purge user 10 (reply) · promote <id> [title] · demote <id> · reply <msg id> text",
-  "Group: settings · welcome · setwelcome · antilink · antispam · anticaps · antiforward · servicemsgs · captcha · slowmode · lock · unlock · setrules · rulesgate",
-  "AI and feeds: ask · translate · summary · ai on/off · aimod on/off · digest on/off · feed add @handle · feed broadcast on/off",
-  "Writing (reply to a message or type the text after the command): summarize · rewrite · grammar · caption <topic> · hashtags <topic> · email <what you need> · prompt <your prompt>",
-  "Writing more: essay <topic> · story <topic> · poem <topic> · roast <name> · dream <text> · code <task> · debug <code> · explain <code> · regex <what> · cite <claim> · flashcard <text> · book <title> · idiom <phrase> · calories <food> · linux <task> · persona <who> <text> · interview <role>",
-  "Tools: json · base64 [decode] <text> · pass 20 · color #ff8800 · calc 2^10+1 · convert 10 km mi · convert 100 usd egp · timezone Cairo · qr <text> · define <word> · synonym <word> · wiki <topic> · fact · quote · ip 8.8.8.8 · rdap example.com · ping · status",
-  "Focus: todo · todo add buy milk · todo done 1 · todo del 2 · timer 10m · pomodoro",
-  "Info: news [topic] · stock AAPL · recipe chicken · lyrics Artist - Title · steam · quake · holiday EG · sun Cairo, Egypt · distance Cairo, Egypt to Alexandria, Egypt · map Eiffel Tower · arxiv attention · periodic Fe · ebook pride and prejudice · github telegram bot · graph x^2-3x",
-  "Voice: tts on/off · tts auto on/off · tts voice cora · say <text> · voice reply on/off · voice every 09:00 <text>",
-  "Games: flag · logo · mathduel · hangman · wordchain",
-  "Files: pdf_chat (reply to a PDF) · exif (reply to a photo) · burn (text that deletes itself) · fake_id · tempmail check",
-  "Extras: filter add trigger | reply · role add 5 Regular · note save name | text · raid threshold 20 · dashboard · settings export",
-  "Tell the admin: feedback <your message>",
-  "Invites and admin: referral · fsub @channel · export_users",
-  "Cards: uno (then Join, Start, My hand) · uno play 3 · uno play 3 red · uno draw · uno stop",
-  "Group games: mafia (then Join, Start, My role) · mafia stop · akinator (then Yes, No, Maybe) · akinator stop",
+  styleTitle("🤖", "Astraea"),
+  STYLE_RULE,
+  deco(EMOJI.members, "Members: help · rules · report · rank · balance · daily · work · summary 20 · transcribe (reply to a voice note) · note <name> · afk · notify on"),
+  "",
+  deco(EMOJI.mod, "Moderation: ban · unban · kick · mute 1h reason · unmute · mutes · bans · warn <id> reason · warns · resetwarns · warn expiry 7 · purge user 10 (reply) · promote <id> [title] · demote <id> · reply <msg id> text"),
+  "",
+  deco(EMOJI.group, "Group: settings · welcome · setwelcome · antilink · antispam · anticaps · antiforward · servicemsgs · captcha · slowmode · lock · unlock · setrules · rulesgate"),
+  "",
+  deco(EMOJI.bot, "AI and feeds: ask · translate · summary · ai on/off · aimod on/off · digest on/off · feed add @handle · feed broadcast on/off"),
+  "",
+  deco(EMOJI.write, "Writing (reply to a message or type the text after the command): summarize · rewrite · grammar · caption <topic> · hashtags <topic> · email <what you need> · prompt <your prompt>"),
+  "",
+  deco(EMOJI.write2, "Writing more: essay <topic> · story <topic> · poem <topic> · roast <name> · dream <text> · code <task> · debug <code> · explain <code> · regex <what> · cite <claim> · flashcard <text> · book <title> · idiom <phrase> · calories <food> · linux <task> · persona <who> <text> · interview <role>"),
+  "",
+  deco(EMOJI.tools, "Tools: json · base64 [decode] <text> · pass 20 · color #ff8800 · calc 2^10+1 · convert 10 km mi · convert 100 usd egp · timezone Cairo · qr <text> · define <word> · synonym <word> · wiki <topic> · fact · quote · ip 8.8.8.8 · rdap example.com · ping · status"),
+  "",
+  deco(EMOJI.focus, "Focus: todo · todo add buy milk · todo done 1 · todo del 2 · timer 10m · pomodoro"),
+  "",
+  deco(EMOJI.info, "Info: news [topic] · stock AAPL · recipe chicken · lyrics Artist - Title · steam · quake · holiday EG · sun Cairo, Egypt · distance Cairo, Egypt to Alexandria, Egypt · map Eiffel Tower · arxiv attention · periodic Fe · ebook pride and prejudice · github telegram bot · graph x^2-3x"),
+  "",
+  deco(EMOJI.voice, "Voice: tts on/off · tts auto on/off · tts voice cora · say <text> · voice reply on/off · voice every 09:00 <text>"),
+  "",
+  deco(EMOJI.games, "Games: flag · logo · mathduel · hangman · wordchain"),
+  "",
+  deco(EMOJI.files, "Files: pdf_chat (reply to a PDF) · exif (reply to a photo) · burn (text that deletes itself) · fake_id · tempmail check"),
+  "",
+  deco(EMOJI.extras, "Extras: filter add trigger | reply · role add 5 Regular · note save name | text · raid threshold 20 · dashboard · settings export"),
+  "",
+  deco(EMOJI.tell, "Tell the admin: feedback <your message>"),
+  "",
+  deco(EMOJI.invites, "Invites and admin: referral · fsub @channel · export_users"),
+  "",
+  deco(EMOJI.cards, "Cards: uno (then Join, Start, My hand) · uno play 3 · uno play 3 red · uno draw · uno stop"),
+  "",
+  deco(EMOJI.ggames, "Group games: mafia (then Join, Start, My role) · mafia stop · akinator (then Yes, No, Maybe) · akinator stop"),
 ].join("\n");
 
 const WELCOME_PLACEHOLDERS = "{name}, {chat}, {id}, {count}";
@@ -675,11 +715,12 @@ async function entryGate(env, update) {
   if (update.callback_query) await tg.answerCallbackQuery(env, update.callback_query.id).catch(() => {});
   if (await markOnce(env, `gate:${from.id}`, 600).catch(() => true)) {
     const lang = langOf(await getSettings(env, chat.id).catch(() => ({})));
-    const line = t(lang, "gate.join", {
-      group: cfg.title || cfg.group,
-      link: cfg.link || `https://t.me/${bare}`,
-    });
-    await tg.sendMessage(env, chat.id, line).catch(() => {});
+    const line = t(lang, "gate.line", { group: cfg.title || cfg.group });
+    const url = cfg.link || `https://t.me/${bare}`;
+    await tg.sendMessage(env, chat.id, line, {
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: [[{ text: t(lang, "gate.button"), url }]] },
+    }).catch(() => {});
   }
   return true;
 }
@@ -1307,7 +1348,7 @@ async function dailyCommand(message, env, chatId) {
   const wait = DAILY_MS - (Date.now() - Number(rec.lastDaily || 0));
   if (wait > 0) {
     const hours = Math.max(1, Math.ceil(wait / 3600000));
-    await tg.sendMessage(env, chatId, `You already claimed today. Come back in about ${hours}h.`, replyParams(message));
+    await tg.sendMessage(env, chatId, deco(EMOJI.wait, `You already claimed today. Come back in about ${hours}h.`), replyParams(message));
     return;
   }
   // A claim within 48 hours of the last one keeps the streak going; each day of
@@ -1324,8 +1365,8 @@ async function dailyCommand(message, env, chatId) {
     env,
     chatId,
     bonus
-      ? `+${DAILY_COINS + bonus} coins (${DAILY_COINS} plus ${bonus} for a ${rec.streak}-day streak). Balance: ${rec.coins}.`
-      : `+${DAILY_COINS} coins. Balance: ${rec.coins}.`,
+      ? deco(EMOJI.gift, `+${DAILY_COINS + bonus} coins (${DAILY_COINS} plus ${bonus} for a ${rec.streak}-day streak). Balance: ${rec.coins}.`)
+      : deco(EMOJI.gift, `+${DAILY_COINS} coins. Balance: ${rec.coins}.`),
     replyParams(message),
   );
 }
@@ -1337,9 +1378,10 @@ async function balanceCommand(message, env, chatId) {
   const all = Object.values(eco.users);
   const place = all.filter((u) => Number(u.coins || 0) > coins).length + 1;
   const wait = DAILY_MS - (Date.now() - Number(rec.lastDaily || 0));
-  const lines = [`You have ${coins} coins.`];
-  if (all.length > 1 && coins > 0) lines.push(`Place ${place} of ${all.length} in this group.`);
-  lines.push(wait > 0 ? `Daily bonus again in about ${Math.max(1, Math.ceil(wait / 3600000))}h.` : "Your daily bonus is ready: daily");
+  const lang = await chatLang(env, chatId).catch(() => "en");
+  const lines = [styleTitle("🪙", t(lang, "style.wallet")), STYLE_RULE, deco(EMOJI.money, `You have ${coins} coins.`)];
+  if (all.length > 1 && coins > 0) lines.push(deco(EMOJI.place, `Place ${place} of ${all.length} in this group.`));
+  lines.push(wait > 0 ? deco(EMOJI.wait, `Daily bonus again in about ${Math.max(1, Math.ceil(wait / 3600000))}h.`) : deco(EMOJI.gift, "Your daily bonus is ready: daily"));
   await tg.sendMessage(env, chatId, lines.join("\n"), replyParams(message));
 }
 
@@ -3922,7 +3964,12 @@ function roleSentence(role) {
 function mafiaTable(game) {
   if (game.phase === "lobby") {
     const names = game.players.map((p) => escapeHtml(p.name)).join(", ");
-    return `<b>Mafia</b>\nPlayers (${game.players.length}): ${names}\nNeeds 4 to 10 players. Tap Join, then Start.`;
+    return [
+      boldTitle("Mafia"),
+      STYLE_RULE,
+      deco(EMOJI.players, `Players (${game.players.length}): ${names}`),
+      deco(EMOJI.join, `Needs 4 to 10 players. Tap Join, then Start.`),
+    ].join("\n");
   }
   const living = mafia.alive(game).map((p) => escapeHtml(p.name)).join(", ");
   const count = mafia.alive(game).length;
@@ -4149,7 +4196,14 @@ function unoButtons(game) {
 
 function unoTable(game) {
   const names = game.players.map((p) => escapeHtml(p.name));
-  if (game.phase === "lobby") return `<b>Uno</b>\nPlayers (${names.length}): ${names.join(", ")}\nWaiting for 2 to ${uno.MAX_PLAYERS} players. Tap Join, then Start.`;
+  if (game.phase === "lobby") {
+    return [
+      boldTitle("Uno"),
+      STYLE_RULE,
+      deco(EMOJI.players, `Players (${names.length}): ${names.join(", ")}`),
+      deco(EMOJI.join, `Waiting for 2 to ${uno.MAX_PLAYERS} players. Tap Join, then Start.`),
+    ].join("\n");
+  }
   const counts = game.players.map((p) => `${escapeHtml(p.name)} ${p.hand.length}`).join(" · ");
   return `<b>Uno</b>\nTop card: ${uno.label(game.top)} (${uno.colorEmoji(game.color)})\nCards: ${counts}\nPlaying now: <b>${escapeHtml(uno.current(game).name)}</b>\nPlay with: uno play 3 (the card number from My hand). Wilds need a colour: uno play 3 red`;
 }
@@ -4939,7 +4993,7 @@ async function onCommand(message, env, text) {
     return;
   }
 
-  if (!adminCommands.has(name)) {    await tg.sendMessage(env, chatId, t(await chatLang(env, chatId), "err.unknown"), replyParams(message));
+  if (!adminCommands.has(name)) {    await tg.sendMessage(env, chatId, deco(EMOJI.warn, t(await chatLang(env, chatId), "err.unknown")), replyParams(message));
     return;
   }
   if (!isGroup) {
@@ -6648,13 +6702,14 @@ async function rankText(env, chatId, user) {
   const pct = next > prev ? Math.min(100, Math.round(((xp - prev) / (next - prev)) * 100)) : 0;
   const filled = Math.round(pct / 10);
   return [
-    `<b>${escapeHtml(displayName(user))}</b>`,
+    boldTitle(displayName(user)),
+    STYLE_RULE,
     `Level ${level} - ${xp} XP`,
-    `[${"=".repeat(filled)}${"-".repeat(10 - filled)}] ${pct}% to level ${level + 1}`,
-    `${Math.max(0, next - xp)} XP to go.`,
-    `Rep: ${rep}`,
-    `Coins: ${Number(((await ecoGet(env, chatId)).users[String(user.id)] || {}).coins || 0)}`,
-    ...(role ? [`Role: ${escapeHtml(role)}`] : []),
+    deco(EMOJI.progress, `[${"=".repeat(filled)}${"-".repeat(10 - filled)}] ${pct}% to level ${level + 1}`),
+    deco(EMOJI.togo, `${Math.max(0, next - xp)} XP to go.`),
+    deco(EMOJI.tell, `Rep: ${rep}`),
+    deco(EMOJI.wallet, `Coins: ${Number(((await ecoGet(env, chatId)).users[String(user.id)] || {}).coins || 0)}`),
+    ...(role ? [deco(EMOJI.role, `Role: ${escapeHtml(role)}`)] : []),
   ].join("\n");
 }
 
