@@ -1761,6 +1761,19 @@ for (const chat of [GROUP, GROUP2, GROUP3]) {
   await send(env, msgIn(dm, answer, { from: MEMBER }));
   check("solving the scramble in the DM wins", lastText().includes(answer) && Boolean(callsOf("sendMessage").pop().payload.reply_markup), lastText().slice(0, 60));
 
+  // A round whose answer is also a command name: the game claims the word
+  // before the command path sees it, so the round can always be won.
+  kv._map.set(`game:${PRIVATE_ID}`, JSON.stringify({ answer: "help", expiresAt: Date.now() + 300000 }));
+  calls.length = 0;
+  await send(env, msgIn(dm, "help", { from: MEMBER }));
+  check("an answer that is also a command still wins", lastText().includes("help") && Boolean(callsOf("sendMessage").pop().payload.reply_markup), lastText().slice(0, 60));
+
+  // Any other command typed during a round is dispatched as usual.
+  kv._map.set(`game:${PRIVATE_ID}`, JSON.stringify({ answer: "planet", expiresAt: Date.now() + 300000 }));
+  calls.length = 0;
+  await send(env, msgIn(dm, "help", { from: MEMBER }));
+  check("an ordinary command still works during a round", lastText().includes("Members:"), lastText().slice(0, 60));
+
   // Uno: two players, buttons for join/start/hand, plays by number, a stale-table guard
   {
     const UG = { id: -1007070707070, type: "supergroup", title: "Uno Group" };

@@ -776,6 +776,12 @@ async function handleMessage(message, env) {
   }
 
   if (text.startsWith("/") || parseCommand(text)) {
+    // A word that is also a command name is still a fair answer while a
+    // scramble is waiting for exactly that word, so the game claims it before
+    // the command path sees it. Nothing else changes: any other command typed
+    // during a round is dispatched as usual, and this costs one read only when
+    // the message already looked like a command.
+    if (await checkGuess(env, chatId, message, text).catch(() => false)) return;
     return onCommand(message, env, text);
   }
 
