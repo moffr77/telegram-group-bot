@@ -25,8 +25,6 @@ import { statsCard, statsCaption } from "./owner-note.js";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FLUSH_MS = 15 * 60 * 1000; // the slowest the day counters may lag, same as the XP buffer
 const FLUSH_MSGS = 50; // or this many messages, whichever comes first
-const CARD_FRESH_MS = 55 * 60 * 1000; // an edit younger than this is enough
-const CARD_PATIENCE_MS = 70 * 60 * 1000; // past this, do not wait for the hour mark
 const CARD_WINDOW_MIN = 5; // only the first minutes of an hour touch the card key
 const CSV_MAX_USERS = 2000;
 
@@ -227,14 +225,14 @@ export async function statsCardRun(env, now = Date.now()) {
   const chatId = owner && owner.id ? String(owner.id) : "";
   if (!chatId) return { ran: false, reason: "no owner record" };
 
+  // Only the first minutes of an hour look at the card key, so a minute-by-
+  // minute cron costs five reads an hour and nothing else. The first card after
+  // a deploy goes out in that window; after that the edit lands on the hour.
   const minute = new Date(now).getUTCMinutes();
+  if (minute >= CARD_WINDOW_MIN) return { ran: false, reason: "off the hour" };
   const held = await readJson(env, CARD_KEY);
   const hasCard = Boolean(held && held.message_id && String(held.chat) === chatId);
-  const age = now - Number((held && held.at) || 0);
-
-  if (hasCard && age < CARD_FRESH_MS) return { ran: false, reason: "fresh" };
-  if (hasCard && minute >= CARD_WINDOW_MIN && age < CARD_PATIENCE_MS) return { ran: false, reason: "waiting for the hour" };
-  if (!hasCard && minute >= CARD_WINDOW_MIN && held && age < CARD_PATIENCE_MS) return { ran: false, reason: "waiting for the hour" };
+  if (hasCard && minute !== 0) return { ran: false, reason: "already edited this hour" };
 
   const snapshot = await statsSnapshot(env, now);
   const text = statsCard(snapshot);
@@ -243,15 +241,11 @@ export async function statsCardRun(env, now = Date.now()) {
   if (hasCard) {
     try {
       await tg.editMessageText(env, chatId, held.message_id, text, { parse_mode: "HTML", reply_markup: replyMarkup });
-      await writeJson(env, CARD_KEY, { chat: chatId, message_id: held.message_id, at: now });
       return { ran: true, edited: true, messageId: held.message_id };
     } catch (err) {
       const reason = String((err && err.message) || err || "");
-      if (/not modified/i.test(reason)) {
-        await writeJson(env, CARD_KEY, { chat: chatId, message_id: held.message_id, at: now });
-        return { ran: true, edited: true, unchanged: true, messageId: held.message_id };
-      }
-      // Deleted or no longer editable: fall through and post one new card.
+      if (/not modified/i.test(reason)) return { ran: true, edited: true, unchanged: true, messageId: held.message_id };
+      // Deleted or no longer editable: post one new card below and carry on.
     }
   }
 
