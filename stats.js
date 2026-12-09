@@ -241,10 +241,17 @@ export async function statsCardRun(env, now = Date.now()) {
   if (hasCard) {
     try {
       await tg.editMessageText(env, chatId, held.message_id, text, { parse_mode: "HTML", reply_markup: replyMarkup });
+      // One line in the Worker log, because an edit leaves no other trace: the
+      // KV record only changes when a card is posted, so without this the log
+      // cannot tell an hourly edit from a silent no-op.
+      console.log(JSON.stringify({ evt: "stats.card", action: "edited", message_id: held.message_id }));
       return { ran: true, edited: true, messageId: held.message_id };
     } catch (err) {
       const reason = String((err && err.message) || err || "");
-      if (/not modified/i.test(reason)) return { ran: true, edited: true, unchanged: true, messageId: held.message_id };
+      if (/not modified/i.test(reason)) {
+        console.log(JSON.stringify({ evt: "stats.card", action: "unchanged", message_id: held.message_id }));
+        return { ran: true, edited: true, unchanged: true, messageId: held.message_id };
+      }
       // Deleted or no longer editable: post one new card below and carry on.
     }
   }
@@ -253,6 +260,7 @@ export async function statsCardRun(env, now = Date.now()) {
   const first = Array.isArray(sent) ? sent[0] : sent;
   const messageId = first && first.message_id ? first.message_id : 0;
   if (messageId) await writeJson(env, CARD_KEY, { chat: chatId, message_id: messageId, at: now });
+  console.log(JSON.stringify({ evt: "stats.card", action: messageId ? "posted" : "post-failed", message_id: messageId }));
   return { ran: true, edited: false, messageId };
 }
 
