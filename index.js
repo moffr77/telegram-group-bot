@@ -614,10 +614,68 @@ export default {
 
 let ctxRef = null;
 
+// --- entry gate --------------------------------------------------------------
+// One group can stand at the door: someone who is not a member of it gets one
+// line telling them where to join and is served nothing else. Off unless a
+// record is present, so deploying this changes nothing until someone writes it:
+//
+//   cfg:gate = { on: true, group: -100..., title: "...", link: "https://t.me/..." }
+//
+// It fails open. If the membership check throws, the person is served as usual,
+// because a flaky check must never lock anyone out of the bot.
+const gateMemo = { at: 0, cfg: null };
+
+async function gateConfig(env) {
+  if (Date.now() - gateMemo.at < 60000) return gateMemo.cfg;
+  const stored = await storeGet(env, "cfg:gate").catch(() => null);
+  gateMemo.at = Date.now();
+  gateMemo.cfg = stored && stored.on && stored.group ? stored : null;
+  return gateMemo.cfg;
+}
+
+async function isOwnerId(env, userId) {
+  if (!userId) return false;
+  if (String((env && env.OWNER_CHAT) || "") === String(userId)) return true;
+  const stored = await storeGet(env, "cfg:owner").catch(() => null);
+  return Boolean(stored && String(stored.id) === String(userId));
+}
+
+// True when this update must not be served.
+async function entryGate(env, update) {
+  const cfg = await gateConfig(env).catch(() => null);
+  if (!cfg) return false;
+  const chat =
+    (update.message && update.message.chat) ||
+    (update.callback_query && update.callback_query.message && update.callback_query.message.chat) ||
+    (update.my_chat_member && update.my_chat_member.chat) ||
+    null;
+  if (!chat || !chat.id) return false;
+  const group = String(cfg.group);
+  const bare = group.replace(/^@/, "").toLowerCase();
+  if (String(chat.id) === group) return false;
+  if (bare && String(chat.username || "").toLowerCase() === bare) return false;
+  const from = (update.message && update.message.from) || (update.callback_query && update.callback_query.from) || null;
+  if (!from || from.is_bot) return false;
+  if (await isOwnerId(env, from.id).catch(() => true)) return false;
+  const member = await inRequiredChannel(env, cfg.group, from.id).catch(() => true);
+  if (member) return false;
+  if (update.callback_query) await tg.answerCallbackQuery(env, update.callback_query.id).catch(() => {});
+  if (await markOnce(env, `gate:${from.id}`, 600).catch(() => true)) {
+    const lang = langOf(await getSettings(env, chat.id).catch(() => ({})));
+    const line = t(lang, "gate.join", {
+      group: cfg.title || cfg.group,
+      link: cfg.link || `https://t.me/${bare}`,
+    });
+    await tg.sendMessage(env, chat.id, line).catch(() => {});
+  }
+  return true;
+}
+
 async function handleUpdate(update, env) {
   if (!update) return;
   const firstSeen = await markOnce(env, `u:${update.update_id}`);
   if (!firstSeen) return;
+  if (await entryGate(env, update).catch(() => false)) return;
 
   if (update.my_chat_member) return handleMyChatMember(update.my_chat_member, env);
   if (update.callback_query) {
