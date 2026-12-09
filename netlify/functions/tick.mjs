@@ -7,10 +7,11 @@
 
 import { tick } from "../../failover/netlify-lib.js";
 
-// The schedule is OFF on purpose: the watchdog moves to a GitHub Actions
-// workflow, and until the fallback is proven to answer, nothing may move the
-// webhook. The function stays deployed but is never invoked on a timer.
-export const config = {};
+// Interim watchdog. The destination is a GitHub Actions schedule outside both
+// hosts; until that permission lands, this tick keeps the bot protected. The
+// repair rule below it is hardened (probe the target, read the webhook back,
+// restore the last good url), so a healthy primary is never disturbed.
+export const config = { schedule: "* * * * *" };
 
 export default async () => {
   try {
