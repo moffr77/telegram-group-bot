@@ -159,6 +159,32 @@ export function telegramClient({ token, apiBase = "https://api.telegram.org" }) 
 export async function runWatchdog({ cfg, telegram, store, localState, log = () => {}, now = Date.now }) {
   const config = { ...DEFAULT_WATCHDOG, ...cfg };
   const report = { at: new Date(now()).toISOString(), primary: null, fallback: null, action: "none", reason: "", webhook: null, ok: true };
+  // The last webhook url that was seen in place, so a setWebhook that leaves
+  // Telegram with nothing can be undone in the same run.
+  let lastGoodUrl = "";
+
+  // A setWebhook is never sent blind. The target has to answer a healthy probe
+  // in this run, because Telegram clears the stored webhook when a setWebhook is
+  // refused (an unresolvable host does it), and the url is read back afterwards
+  // so an empty webhook is restored before the tick returns.
+  const putWebhook = async (url, base) => {
+    if (!url) throw new Error("refusing to set an empty webhook url");
+    const probe = await probeHealth(base, config.probeTimeoutMs);
+    if (!probe.ok) throw new Error(`refusing to point the webhook at an unhealthy host: ${base} (${probe.detail})`);
+    const before = await telegram.getWebhookInfo().catch(() => null);
+    if (before && before.url) lastGoodUrl = before.url;
+    await telegram.setWebhook(url, { secret: config.webhookSecret, allowedUpdates: config.allowedUpdates });
+    const info = await telegram.getWebhookInfo();
+    if (!info || !info.url) {
+      if (lastGoodUrl && lastGoodUrl !== url) {
+        await telegram
+          .setWebhook(lastGoodUrl, { secret: config.webhookSecret, allowedUpdates: config.allowedUpdates })
+          .catch(() => {});
+      }
+      throw new Error(`webhook came back empty after setting ${url}; restored ${lastGoodUrl || "nothing"}`);
+    }
+    return info.url;
+  };
 
   let state = localState || initialState();
   let storedRaw = null;
@@ -217,13 +243,8 @@ export async function runWatchdog({ cfg, telegram, store, localState, log = () =
   try {
     if (verdict.action === "to-fallback" || verdict.action === "to-primary") {
       if (!targetUrl) throw new Error("no webhook url for the chosen host");
-      await telegram.setWebhook(targetUrl, {
-        secret: config.webhookSecret,
-        allowedUpdates: config.allowedUpdates,
-      });
-      const info = await telegram.getWebhookInfo();
-      report.webhook = info && info.url;
-      if (!report.webhook || report.webhook !== targetUrl) {
+      report.webhook = await putWebhook(targetUrl, targetBase);
+      if (report.webhook !== targetUrl) {
         throw new Error(`webhook did not take: ${report.webhook} != ${targetUrl}`);
       }
       await persist();
@@ -241,12 +262,18 @@ export async function runWatchdog({ cfg, telegram, store, localState, log = () =
       const info = await telegram.getWebhookInfo();
       report.webhook = info && info.url;
       if (report.webhook !== targetUrl) {
-        await telegram.setWebhook(targetUrl, { secret: config.webhookSecret, allowedUpdates: config.allowedUpdates });
-        const again = await telegram.getWebhookInfo();
-        report.webhook = again && again.url;
-        report.action = "repair";
-        report.reason = `webhook had drifted to ${report.webhook}`;
-        log(`watchdog: repaired the webhook back to ${targetUrl}`);
+        const drifted = report.webhook;
+        try {
+          report.webhook = await putWebhook(targetUrl, targetBase);
+          report.action = "repair";
+          report.reason = `webhook had drifted to ${drifted}`;
+          log(`watchdog: repaired the webhook back to ${targetUrl}`);
+        } catch (err) {
+          // A repair that cannot be made safely is skipped and reported, never
+          // attempted blind: a refused setWebhook would wipe the webhook.
+          report.reason = `left the webhook alone: ${err && err.message}`;
+          log(`watchdog: ${report.reason}`);
+        }
       }
     }
   } catch (err) {

@@ -26,6 +26,9 @@ export async function botEnv() {
 
 // Feed one Telegram update through the real handler.
 export async function runUpdate(body) {
+  // Only the host Telegram is talking to may answer. Anything else refuses, so
+  // the delivery is retried instead of being answered twice or dropped.
+  if (!(await isActiveHost())) return new Response("not active", { status: 503 });
   const { env } = await botEnv();
   const pending = [];
   const ctx = {
