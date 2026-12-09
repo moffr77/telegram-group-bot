@@ -88,7 +88,7 @@ const STYLE_RULE = "──────────";
 const styleTitle = (emoji, text) => `${emoji} <b>${text}</b>`;
 
 const EMOJI = {
-  bot: "🤖", members: "👥", mod: "🛡", group: "⚙️", write: "✍️", tools: "🧰", focus: "⏱",
+  bot: "🤖", members: "👥", mod: "🛡", group: "⚙️", write: "✍️", write2: "📝", tools: "🧰", focus: "⏱",
   info: "📰", voice: "🎙", games: "🎮", files: "📄", extras: "✨", tell: "💬", invites: "🔗",
   cards: "🃏", ggames: "🎲", level: "📊", progress: "📈", togo: "⚡", rank: "🏅", wallet: "🪙",
   players: "👥",
@@ -97,6 +97,9 @@ const EMOJI = {
 // Puts one marker in front of a line. The marker sits outside the phrase table so the
 // line itself stays the exact string the translations are keyed on.
 const deco = (marker, line) => `${marker} ${line}`;
+// Names and game names stay unmarked: the marker would make a line the audit
+// cannot match against the phrase table in a language that keeps the word.
+const boldTitle = (text) => `<b>${text}</b>`;
 
 const HELP_TEXT = [
   styleTitle("🤖", "Astraea"),
@@ -111,7 +114,7 @@ const HELP_TEXT = [
   "",
   deco(EMOJI.write, "Writing (reply to a message or type the text after the command): summarize · rewrite · grammar · caption <topic> · hashtags <topic> · email <what you need> · prompt <your prompt>"),
   "",
-  deco(EMOJI.write, "Writing more: essay <topic> · story <topic> · poem <topic> · roast <name> · dream <text> · code <task> · debug <code> · explain <code> · regex <what> · cite <claim> · flashcard <text> · book <title> · idiom <phrase> · calories <food> · linux <task> · persona <who> <text> · interview <role>"),
+  deco(EMOJI.write2, "Writing more: essay <topic> · story <topic> · poem <topic> · roast <name> · dream <text> · code <task> · debug <code> · explain <code> · regex <what> · cite <claim> · flashcard <text> · book <title> · idiom <phrase> · calories <food> · linux <task> · persona <who> <text> · interview <role>"),
   "",
   deco(EMOJI.tools, "Tools: json · base64 [decode] <text> · pass 20 · color #ff8800 · calc 2^10+1 · convert 10 km mi · convert 100 usd egp · timezone Cairo · qr <text> · define <word> · synonym <word> · wiki <topic> · fact · quote · ip 8.8.8.8 · rdap example.com · ping · status"),
   "",
@@ -709,10 +712,7 @@ async function entryGate(env, update) {
   if (update.callback_query) await tg.answerCallbackQuery(env, update.callback_query.id).catch(() => {});
   if (await markOnce(env, `gate:${from.id}`, 600).catch(() => true)) {
     const lang = langOf(await getSettings(env, chat.id).catch(() => ({})));
-    const line = t(lang, "gate.join", {
-      group: cfg.title || cfg.group,
-      link: cfg.link || `https://t.me/${bare}`,
-    });
+    const line = t(lang, "gate.line", { group: cfg.title || cfg.group });
     const url = cfg.link || `https://t.me/${bare}`;
     await tg.sendMessage(env, chat.id, line, {
       parse_mode: "HTML",
@@ -3948,7 +3948,7 @@ function mafiaTable(game) {
   if (game.phase === "lobby") {
     const names = game.players.map((p) => escapeHtml(p.name)).join(", ");
     return [
-      styleTitle("🎭", "Mafia"),
+      boldTitle("Mafia"),
       STYLE_RULE,
       deco(EMOJI.players, `Players (${game.players.length}): ${names}`),
       deco(EMOJI.join, `Needs 4 to 10 players. Tap Join, then Start.`),
@@ -4181,7 +4181,7 @@ function unoTable(game) {
   const names = game.players.map((p) => escapeHtml(p.name));
   if (game.phase === "lobby") {
     return [
-      styleTitle("🃏", "Uno"),
+      boldTitle("Uno"),
       STYLE_RULE,
       deco(EMOJI.players, `Players (${names.length}): ${names.join(", ")}`),
       deco(EMOJI.join, `Waiting for 2 to ${uno.MAX_PLAYERS} players. Tap Join, then Start.`),
@@ -6685,9 +6685,9 @@ async function rankText(env, chatId, user) {
   const pct = next > prev ? Math.min(100, Math.round(((xp - prev) / (next - prev)) * 100)) : 0;
   const filled = Math.round(pct / 10);
   return [
-    styleTitle("🏅", displayName(user)),
+    boldTitle(displayName(user)),
     STYLE_RULE,
-    deco(EMOJI.level, `Level ${level} - ${xp} XP`),
+    `Level ${level} - ${xp} XP`,
     deco(EMOJI.progress, `[${"=".repeat(filled)}${"-".repeat(10 - filled)}] ${pct}% to level ${level + 1}`),
     deco(EMOJI.togo, `${Math.max(0, next - xp)} XP to go.`),
     deco(EMOJI.tell, `Rep: ${rep}`),
