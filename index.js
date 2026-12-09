@@ -633,11 +633,21 @@ async function gateConfig(env) {
   return gateMemo.cfg;
 }
 
+const ownerMemo = { at: 0, id: "" };
+async function ownerId(env) {
+  if (Date.now() - ownerMemo.at < 60000) return ownerMemo.id;
+  const stored = await storeGet(env, "cfg:owner").catch(() => null);
+  ownerMemo.at = Date.now();
+  ownerMemo.id = stored && stored.id ? String(stored.id) : "";
+  return ownerMemo.id;
+}
+
+// One KV read a minute for the owner, not one per message: the gate asks this
+// for every message it sees.
 async function isOwnerId(env, userId) {
   if (!userId) return false;
   if (String((env && env.OWNER_CHAT) || "") === String(userId)) return true;
-  const stored = await storeGet(env, "cfg:owner").catch(() => null);
-  return Boolean(stored && String(stored.id) === String(userId));
+  return String(userId) === (await ownerId(env));
 }
 
 // True when this update must not be served.
