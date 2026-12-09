@@ -10,6 +10,8 @@
 // two are the model chain; keyless routes take over if they are missing).
 
 import * as tg from "./telegram.js";
+import { csvFailedNote, csvWorkingNote } from "./owner-note.js";
+import { flushStats, noteStats, statsCardRun, statsCsv } from "./stats.js";
 import { AllProvidersFailed, CHAIN, EDGE_VOICES, configuredProviders, describeAttempts, edgeSynthesize, providerReport, runChat, transcribeAudio, synthesize, ttsAvailable } from "./providers.js";
 import {
   DEFAULT_SETTINGS,
@@ -607,6 +609,7 @@ export default {
         await runMuteSweep(env).catch(() => {});
         await runVoiceAnnouncements(env).catch(() => {});
         await flushXp(env).catch(() => {});
+        await statsCardRun(env).catch(() => {});
       })()
     );
   },
@@ -758,6 +761,14 @@ async function handleMessage(message, env) {
   }
 
   const text = typeof message.text === "string" ? message.text : typeof message.caption === "string" ? message.caption : "";
+
+  // Count what the bot sees. Memory only on this path: the counters reach KV
+  // with the XP flush, so a message costs no extra write.
+  {
+    const parsedForStats = parseCommand(text);
+    const counted = noteStats(env, message, parsedForStats ? parsedForStats.name : "").catch(() => {});
+    if (ctxRef) ctxRef.waitUntil(counted);
+  }
 
   // A voice note aimed at Astraea gets heard, then answered in kind.
   if ((message.voice || message.audio || message.video_note) && from.id && !from.is_bot) {
@@ -6681,6 +6692,8 @@ async function xpTotal(env, chatId, userId) {
 
 async function flushXp(env) {
   if (!env || !env.STATE || typeof env.STATE.put !== "function") return;
+  // The day counters ride the same flush, so they cost no write of their own.
+  await flushStats(env).catch(() => {});
   const due = [...xpMemory.entries()].filter(([, row]) => row.dirty);
   if (!due.length) return;
   xpLastFlush = Date.now();
@@ -6826,9 +6839,27 @@ async function handleCallback(query, env) {
   const messageId = query && query.message ? query.message.message_id : null;
   const userId = query && query.from ? query.from.id : null;
 
-  const known = ["set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "uno:", "mf:", "ak:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
+  const known = ["bs:", "set:", "menu:", "gm:", "st:", "cap:", "g2:", "qz:", "ch:", "clr:", "sg:", "ttt:", "uno:", "mf:", "ak:", "rps:", "td:", "jk:", "rb:", "pr:", "lg:", "lang:"].some((prefix) => data.startsWith(prefix));
   if (!chatId || !known) {
     await tg.answerCallbackQuery(env, query.id);
+    return;
+  }
+
+  // Owner only, and silent for anyone else: a wrong tap gets nothing back.
+  if (data === "bs:csv") {
+    const owner = String((await ownerId(env).catch(() => "")) || "");
+    const privateChat = query && query.message && query.message.chat && query.message.chat.type === "private";
+    if (!owner || String(userId) !== owner || !privateChat || String(chatId) !== owner) {
+      await tg.answerCallbackQuery(env, query.id);
+      return;
+    }
+    await tg.answerCallbackQuery(env, query.id, csvWorkingNote);
+    const file = await statsCsv(env).catch(() => null);
+    if (!file) {
+      await tg.sendMessage(env, chatId, csvFailedNote).catch(() => {});
+      return;
+    }
+    await tg.sendDocumentBytes(env, chatId, file.bytes, { filename: file.filename, caption: file.caption }).catch(() => {});
     return;
   }
 
