@@ -606,6 +606,7 @@ export default {
         await runDigests(env).catch(() => {});
         await runMuteSweep(env).catch(() => {});
         await runVoiceAnnouncements(env).catch(() => {});
+        await flushXp(env).catch(() => {});
       })()
     );
   },
@@ -6551,7 +6552,7 @@ async function rankText(env, chatId, user) {
   let xp = 0;
   let rep = 0;
   if (env.STATE) {
-    xp = Number((await env.STATE.get(`xp:${chatId}:${user.id}`)) || 0);
+    xp = await xpTotal(env, chatId, user.id);
     rep = Number((await env.STATE.get(`rep:${chatId}:${user.id}`)) || 0);
   }
   const stored = await storeGet(env, `role:${chatId}:${user.id}`);
@@ -6572,21 +6573,83 @@ async function rankText(env, chatId, user) {
   ].join("\n");
 }
 
+// XP is scored in the isolate and written in batches. It used to cost two KV
+// writes per award (a cooldown key and the score) against a free tier of 1,000
+// writes a day, which one busy evening in a real group clears. The score now
+// lives in memory and is written when that user has scored ten times, or when
+// the isolate has not flushed for fifteen minutes, or when forty users are
+// waiting, whichever comes first. A flush lost to an eviction costs a few XP
+// points and nothing else.
+const XP_FLUSH_MS = 15 * 60 * 1000; // a quiet isolate still writes every 15 minutes
+const XP_PER_USER_FLUSH = 10; // a chatty user is written every ten awards
+const XP_FLUSH_MAX = 40; // or once forty users are waiting
+const xpMemory = new Map(); // xp:<chat>:<user> -> { base, pending, at, dirty }
+let xpLastFlush = 0;
+
+// The score as this isolate knows it: what KV holds plus whatever this isolate
+// has scored but not yet written. Reading KV every time keeps an admin reset or
+// another isolate's flush visible; the read is cheap next to the write it saves.
+async function xpTotal(env, chatId, userId) {
+  const key = `xp:${chatId}:${userId}`;
+  const held = xpMemory.get(key) || { base: 0, pending: 0, awards: 0, at: 0, dirty: false };
+  let stored = held.base;
+  try {
+    if (env.STATE) {
+      const raw = await env.STATE.get(key);
+      const parsed = Number(raw || 0);
+      if (Number.isFinite(parsed)) stored = parsed;
+    }
+  } catch {
+    stored = held.base;
+  }
+  // A stored score that moved without us means someone else wrote it: an admin
+  // reset, or another isolate's flush. Our cached cooldown is stale then, so
+  // drop it and score this message normally.
+  if (stored !== held.base && held.pending === 0) held.at = 0;
+  held.base = stored;
+  xpMemory.set(key, held);
+  return held.base + held.pending;
+}
+
+async function flushXp(env) {
+  if (!env || !env.STATE || typeof env.STATE.put !== "function") return;
+  const due = [...xpMemory.entries()].filter(([, row]) => row.dirty);
+  if (!due.length) return;
+  xpLastFlush = Date.now();
+  for (const [key, row] of due) {
+    const value = row.base + row.pending;
+    row.dirty = false;
+    try {
+      await env.STATE.put(key, String(value));
+      row.base = value;
+      row.pending = 0;
+      row.awards = 0;
+    } catch {
+      row.dirty = true; // keep it for the next flush instead of dropping it
+    }
+  }
+}
+
 async function awardXp(env, chatId, user, settings) {
   if (!env.STATE || !settings.xp || settings.xp.enabled === false) return;
   const key = `xp:${chatId}:${user.id}`;
-  const coolKey = `xpc:${chatId}:${user.id}`;
   const now = Date.now();
-  const last = Number((await env.STATE.get(coolKey)) || 0);
   const cooldown = Number(settings.xp.cooldownSeconds || 60) * 1000;
-  if (now - last < cooldown) return;
-  await env.STATE.put(coolKey, String(now), { expirationTtl: 86400 });
-  const current = Number((await env.STATE.get(key)) || 0);
+  const current = await xpTotal(env, chatId, user.id);
+  const row = xpMemory.get(key);
+  if (now - row.at < cooldown) return;
+  row.at = now;
   const gain = Number(settings.xp.perMessage || 5);
-  await env.STATE.put(key, String(current + gain));
+  row.pending += gain;
+  row.awards += 1;
+  row.dirty = true;
   const before = levelFor(current);
   const after = levelFor(current + gain);
   if (after > before) await grantRole(env, chatId, user, after, settings).catch(() => {});
+  const dirty = [...xpMemory.values()].filter((entry) => entry.dirty).length;
+  if (row.awards >= XP_PER_USER_FLUSH || dirty >= XP_FLUSH_MAX || now - xpLastFlush >= XP_FLUSH_MS) {
+    await flushXp(env).catch(() => {});
+  }
 }
 
 async function giveRep(message, env) {
