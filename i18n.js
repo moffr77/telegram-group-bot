@@ -44,6 +44,8 @@ export function isRtl(code) {
 }
 
 const EN = {
+  "style.wallet": "Wallet",
+  "gate.button": "Join the group",
   "gate.join": "Join {group} first, then I can help you here: {link}",
   "start.tagline": "I keep the group tidy and answer when you need me.",
   "start.pick": "Pick a button, or just say my name.",
@@ -109,6 +111,8 @@ const EN = {
 
 
 const AR = {
+  "style.wallet": "المحفظة",
+  "gate.button": "انضم للجروب",
   "gate.join": "انضم لجروب {group} الأول، وبعد كده أقدر أساعدك هنا: {link}",
   "start.tagline": "بحافظ على نظافة الجروب وبجاوبك لما تحتاجني.",
   "start.pick": "اختار زرار، أو ناديني باسمي.",
@@ -172,6 +176,8 @@ const AR = {
 
 
 const ES = {
+  "style.wallet": "Cartera",
+  "gate.button": "Únete al grupo",
   "gate.join": "Únete primero a {group} y luego te ayudo aquí: {link}",
   "start.tagline": "Mantengo el grupo en orden y te contesto cuando me necesitas.",
   "start.pick": "Elige un botón, o llámame por mi nombre.",
@@ -235,6 +241,8 @@ const ES = {
 
 
 const FR = {
+  "style.wallet": "Portefeuille",
+  "gate.button": "Rejoins le groupe",
   "gate.join": "Rejoins d'abord {group}, ensuite je peux t'aider ici : {link}",
   "start.tagline": "Je garde le groupe en ordre et je réponds quand tu as besoin de moi.",
   "start.pick": "Choisis un bouton, ou appelle-moi par mon nom.",
@@ -297,6 +305,8 @@ const FR = {
 };
 
 const DE = {
+  "style.wallet": "Guthaben",
+  "gate.button": "Gruppe beitreten",
   "gate.join": "Tritt zuerst {group} bei, dann helfe ich dir hier: {link}",
   "start.tagline": "Ich halte die Gruppe in Ordnung und antworte, wenn du mich brauchst.",
   "start.pick": "Wähl einen Knopf, oder nenn mich beim Namen.",
@@ -359,6 +369,8 @@ const DE = {
 };
 
 const PT = {
+  "style.wallet": "Carteira",
+  "gate.button": "Entrar no grupo",
   "gate.join": "Entra primeiro em {group} e depois eu te ajudo aqui: {link}",
   "start.tagline": "Mantenho o grupo em ordem e respondo quando precisas.",
   "start.pick": "Escolhe um botão, ou chama-me pelo nome.",
@@ -421,6 +433,8 @@ const PT = {
 };
 
 const RU = {
+  "style.wallet": "Кошелёк",
+  "gate.button": "Вступить в группу",
   "gate.join": "Сначала вступи в {group}, потом я помогу тебе здесь: {link}",
   "start.tagline": "Я слежу за порядком в группе и отвечаю, когда нужна.",
   "start.pick": "Выбери кнопку или позови меня по имени.",
@@ -484,6 +498,8 @@ const RU = {
 
 
 const TR = {
+  "style.wallet": "Cüzdan",
+  "gate.button": "Grubuna katıl",
   "gate.join": "Önce {group} grubuna katıl, sonra burada sana yardımcı olabilirim: {link}",
   "start.tagline": "Grubu düzenli tutarım ve ihtiyacın olduğunda cevap veririm.",
   "start.pick": "Bir düğme seç, ya da adımı söyle.",
@@ -546,6 +562,8 @@ const TR = {
 };
 
 const HI = {
+  "style.wallet": "वॉलेट",
+  "gate.button": "ग्रुप जॉइन करो",
   "gate.join": "पहले {group} से जुड़ो, फिर मैं यहाँ तुम्हारी मदद कर सकता हूँ: {link}",
   "start.tagline": "मैं ग्रुप साफ-सुथरा रखती हूँ और ज़रूरत पड़े तो जवाब देती हूँ।",
   "start.pick": "कोई बटन चुनो, या मुझे नाम से बुलाओ।",
@@ -608,6 +626,8 @@ const HI = {
 };
 
 const ID = {
+  "style.wallet": "Dompet",
+  "gate.button": "Gabung grup",
   "gate.join": "Gabung dulu ke {group}, setelah itu aku bisa bantu kamu di sini: {link}",
   "start.tagline": "Aku jaga grup tetap rapi dan menjawab kalau kamu butuh.",
   "start.pick": "Pilih tombol, atau panggil namaku.",
