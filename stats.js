@@ -25,6 +25,7 @@ import { statsCard, statsCaption } from "./owner-note.js";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FLUSH_MS = 60 * 60 * 1000; // the slowest the day counters may lag: the card is hourly anyway
 const FLUSH_MSGS = 50; // or this many messages, whichever comes first
+const STALE_MS = 3 * 60 * 1000; // a cold isolate flushes if the stored day is this old
 const CARD_WINDOW_MIN = 5; // only the first minutes of an hour touch the card key
 const CSV_MAX_USERS = 2000;
 
@@ -57,6 +58,7 @@ const mem = {
   seen: new Set(),
   seenGroups: new Set(),
   at: 0,
+  checked: false,
 };
 
 const TOTALS_KEY = "stats:all";
@@ -144,9 +146,21 @@ export async function flushStats(env, force) {
   const dirty = mem.msgs || mem.games || mem.cmds.size || mem.users.size || mem.groups.size || mem.newUsers || mem.newGroups;
   if (!dirty) return;
   const now = Date.now();
-  if (!force && mem.at && now - mem.at < FLUSH_MS && mem.msgs < FLUSH_MSGS) return;
 
+  // A message can land in an isolate that is about to end, and memory dies with
+  // it, so the first flush attempt in an isolate asks the stored day how old it
+  // is: if the last flush is more than a few minutes back, this isolate writes
+  // what it has instead of waiting for the hour. One read per isolate, and at
+  // most one write per burst of activity rather than one per message.
+  const cheap = force || (mem.at && now - mem.at >= FLUSH_MS) || mem.msgs >= FLUSH_MSGS;
   const day = mem.day;
+  let stored = null;
+  if (!cheap) {
+    if (mem.checked) return;
+    mem.checked = true;
+    stored = await readJson(env, dayKey(day));
+    if (now - Number((stored && stored.at) || 0) < STALE_MS) return;
+  }
   const delta = {
     msgs: mem.msgs,
     games: mem.games,
@@ -165,7 +179,8 @@ export async function flushStats(env, force) {
   mem.groups = new Set();
   mem.at = now;
 
-  const stored = (await readJson(env, dayKey(day))) || { msgs: 0, games: 0, cmds: {}, users: {}, groups: [] };
+  if (!stored) stored = await readJson(env, dayKey(day));
+  stored = stored || { msgs: 0, games: 0, cmds: {}, users: {}, groups: [] };
   stored.msgs = Number(stored.msgs || 0) + delta.msgs;
   stored.games = Number(stored.games || 0) + delta.games;
   stored.cmds = stored.cmds && typeof stored.cmds === "object" ? stored.cmds : {};
