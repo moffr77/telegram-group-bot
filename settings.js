@@ -218,8 +218,10 @@ export async function appendLog(env, chatId, entry) {
 
   const counter = (logCounter.get(id) || 0) + 1;
   logCounter.set(id, counter);
-  // Batch KV writes: one flush every ten messages keeps us inside the free tier.
-  if (counter % 10 === 0) {
+  // Batch KV writes: one flush every twenty-five messages keeps us inside the
+  // free tier. The log only feeds /summary, so losing the last few entries to an
+  // eviction costs nothing anyone would notice.
+  if (counter % 25 === 0) {
     const stored = (await kvGet(env, logKey(id))) || [];
     await kvPut(env, logKey(id), mergeLogs(stored, logMemory.get(id) || []), LOG_TTL);
   }

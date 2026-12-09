@@ -44,6 +44,7 @@ export function isRtl(code) {
 }
 
 const EN = {
+  "gate.join": "Join {group} first, then I can help you here: {link}",
   "start.tagline": "I keep the group tidy and answer when you need me.",
   "start.pick": "Pick a button, or just say my name.",
   "btn.settings": "Settings",
@@ -108,6 +109,7 @@ const EN = {
 
 
 const AR = {
+  "gate.join": "انضم لجروب {group} الأول، وبعد كده أقدر أساعدك هنا: {link}",
   "start.tagline": "بحافظ على نظافة الجروب وبجاوبك لما تحتاجني.",
   "start.pick": "اختار زرار، أو ناديني باسمي.",
   "btn.settings": "الإعدادات",
@@ -170,6 +172,7 @@ const AR = {
 
 
 const ES = {
+  "gate.join": "Únete primero a {group} y luego te ayudo aquí: {link}",
   "start.tagline": "Mantengo el grupo en orden y te contesto cuando me necesitas.",
   "start.pick": "Elige un botón, o llámame por mi nombre.",
   "btn.settings": "Ajustes",
@@ -232,6 +235,7 @@ const ES = {
 
 
 const FR = {
+  "gate.join": "Rejoins d'abord {group}, ensuite je peux t'aider ici : {link}",
   "start.tagline": "Je garde le groupe en ordre et je réponds quand tu as besoin de moi.",
   "start.pick": "Choisis un bouton, ou appelle-moi par mon nom.",
   "btn.settings": "Réglages",
@@ -293,6 +297,7 @@ const FR = {
 };
 
 const DE = {
+  "gate.join": "Tritt zuerst {group} bei, dann helfe ich dir hier: {link}",
   "start.tagline": "Ich halte die Gruppe in Ordnung und antworte, wenn du mich brauchst.",
   "start.pick": "Wähl einen Knopf, oder nenn mich beim Namen.",
   "btn.settings": "Einstellungen",
@@ -354,6 +359,7 @@ const DE = {
 };
 
 const PT = {
+  "gate.join": "Entra primeiro em {group} e depois eu te ajudo aqui: {link}",
   "start.tagline": "Mantenho o grupo em ordem e respondo quando precisas.",
   "start.pick": "Escolhe um botão, ou chama-me pelo nome.",
   "btn.settings": "Definições",
@@ -415,6 +421,7 @@ const PT = {
 };
 
 const RU = {
+  "gate.join": "Сначала вступи в {group}, потом я помогу тебе здесь: {link}",
   "start.tagline": "Я слежу за порядком в группе и отвечаю, когда нужна.",
   "start.pick": "Выбери кнопку или позови меня по имени.",
   "btn.settings": "Настройки",
@@ -477,6 +484,7 @@ const RU = {
 
 
 const TR = {
+  "gate.join": "Önce {group} grubuna katıl, sonra burada sana yardımcı olabilirim: {link}",
   "start.tagline": "Grubu düzenli tutarım ve ihtiyacın olduğunda cevap veririm.",
   "start.pick": "Bir düğme seç, ya da adımı söyle.",
   "btn.settings": "Ayarlar",
@@ -538,6 +546,7 @@ const TR = {
 };
 
 const HI = {
+  "gate.join": "पहले {group} से जुड़ो, फिर मैं यहाँ तुम्हारी मदद कर सकता हूँ: {link}",
   "start.tagline": "मैं ग्रुप साफ-सुथरा रखती हूँ और ज़रूरत पड़े तो जवाब देती हूँ।",
   "start.pick": "कोई बटन चुनो, या मुझे नाम से बुलाओ।",
   "btn.settings": "सेटिंग्स",
@@ -599,6 +608,7 @@ const HI = {
 };
 
 const ID = {
+  "gate.join": "Gabung dulu ke {group}, setelah itu aku bisa bantu kamu di sini: {link}",
   "start.tagline": "Aku jaga grup tetap rapi dan menjawab kalau kamu butuh.",
   "start.pick": "Pilih tombol, atau panggil namaku.",
   "btn.settings": "Pengaturan",
@@ -687,4 +697,54 @@ export function aiLanguageLine(code) {
   // The chat language is the default, not a cage: a message written in another
   // language is answered in that language.
   return `Answer in ${meta.label} (${meta.native}) unless the last message is clearly written in another language; then answer in that language. Keep the same voice and length rules.`;
+}
+
+// --- Dates -------------------------------------------------------------------
+// The timezone command prints a stamped time. Day and month names come from this
+// table instead of the machine locale, so every language reads the same shape:
+// weekday, day number, month, then a 24-hour time.
+const EN_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// Egyptian Arabic, written by hand: the names people actually use, with Latin
+// digits so the numbers match the rest of the bot.
+const AR_WEEKDAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+const AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"];
+const DATE_LOCALES = { en: "en-GB", es: "es-ES", fr: "fr-FR", de: "de-DE", pt: "pt-BR", ru: "ru-RU", tr: "tr-TR", hi: "hi-IN", id: "id-ID" };
+
+export function dateStamp(date, zone, code) {
+  const lang = isLang(code) ? code : "en";
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: zone,
+      weekday: "short",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+  } catch {
+    return "";
+  }
+  const pick = (type) => (parts.find((part) => part.type === type) || {}).value || "";
+  const day = pick("day");
+  const time = `${pick("hour")}:${pick("minute")}`;
+  if (lang === "ar") {
+    const weekday = AR_WEEKDAYS[EN_WEEKDAYS.indexOf(pick("weekday"))] || pick("weekday");
+    const month = AR_MONTHS[EN_MONTHS.indexOf(pick("month"))] || pick("month");
+    return `${weekday} ${day} ${month}، ${time}`;
+  }
+  let weekday = pick("weekday");
+  let month = pick("month");
+  if (lang !== "en") {
+    try {
+      const locale = DATE_LOCALES[lang] || "en-GB";
+      weekday = new Intl.DateTimeFormat(locale, { timeZone: zone, weekday: "short" }).format(date);
+      month = new Intl.DateTimeFormat(locale, { timeZone: zone, month: "short" }).format(date);
+    } catch {
+      /* keep the English tokens rather than lose the whole line */
+    }
+  }
+  return `${weekday} ${day} ${month}, ${time}`;
 }

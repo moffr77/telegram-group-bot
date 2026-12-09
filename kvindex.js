@@ -10,15 +10,17 @@
 // So the key set lives in KV: one small index key per prefix, holding the keys
 // that exist under it. A sweep reads the index instead of listing, and anything
 // that creates a key a sweep must see at once adds it to the index. An index is
-// rebuilt from a real listing at most once an hour, which is eight lists an hour
-// for the whole bot instead of eleven a minute, and that rebuild also repairs an
+// rebuilt from a real listing at most once every six hours, which is four lists
+// per prefix a day instead of eleven a minute, and that rebuild also repairs an
 // entry a race dropped. If a listing fails, the index keeps the sweeps working
-// from what it already knows.
+// from what it already knows. The only cost of a long interval is that a deleted
+// key can stay listed until the next rebuild, which costs one read and is
+// skipped.
 //
 // Reads are the roomy quota (100,000 a day), so paying one read per sweep is the
 // trade this makes.
 
-const REBUILD_MS = 60 * 60 * 1000;
+const REBUILD_MS = 6 * 60 * 60 * 1000;
 const INDEX_TTL = 7 * 86400;
 
 // Prefixes worth indexing: a key a sweep looks for, created now and then. The
