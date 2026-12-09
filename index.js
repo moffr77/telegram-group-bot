@@ -91,6 +91,7 @@ const EMOJI = {
   bot: "🤖", members: "👥", mod: "🛡", group: "⚙️", write: "✍️", tools: "🧰", focus: "⏱",
   info: "📰", voice: "🎙", games: "🎮", files: "📄", extras: "✨", tell: "💬", invites: "🔗",
   cards: "🃏", ggames: "🎲", level: "📊", progress: "📈", togo: "⚡", rank: "🏅", wallet: "🪙",
+  players: "👥",
   money: "💰", place: "🏆", wait: "⏳", gift: "🎁", join: "▶️", mafia: "🎭", warn: "⚠️", role: "🎖",
 };
 // Puts one marker in front of a line. The marker sits outside the phrase table so the
