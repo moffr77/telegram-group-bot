@@ -2,6 +2,7 @@
 // Every string a user reads comes from i18n-tools.js, keyed by the chat language.
 
 import { cacheBegin, cached } from "./cache.js";
+import { dateStamp } from "./i18n.js";
 import { tt } from "./i18n-tools.js";
 
 export const TOOL_WORDS = new Set([
@@ -490,15 +491,8 @@ export async function runTool(name, args, opts = {}) {
     const zone = zoneFor(place);
     if (!zone) return { text: tt(lang, "tz_unknown") };
     try {
-      const time = new Intl.DateTimeFormat("en-GB", {
-        timeZone: zone,
-        weekday: "short",
-        day: "2-digit",
-        month: "short",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      }).format(new Date());
+      const time = dateStamp(new Date(), zone, lang);
+      if (!time) return { text: tt(lang, "tz_unknown") };
       const label = place.replace(/\b\w/g, (c) => c.toUpperCase());
       return { text: tt(lang, "tz", { place: label, time: `${time} (${zone})` }) };
     } catch {

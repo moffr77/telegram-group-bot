@@ -688,3 +688,53 @@ export function aiLanguageLine(code) {
   // language is answered in that language.
   return `Answer in ${meta.label} (${meta.native}) unless the last message is clearly written in another language; then answer in that language. Keep the same voice and length rules.`;
 }
+
+// --- Dates -------------------------------------------------------------------
+// The timezone command prints a stamped time. Day and month names come from this
+// table instead of the machine locale, so every language reads the same shape:
+// weekday, day number, month, then a 24-hour time.
+const EN_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// Egyptian Arabic, written by hand: the names people actually use, with Latin
+// digits so the numbers match the rest of the bot.
+const AR_WEEKDAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+const AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"];
+const DATE_LOCALES = { en: "en-GB", es: "es-ES", fr: "fr-FR", de: "de-DE", pt: "pt-BR", ru: "ru-RU", tr: "tr-TR", hi: "hi-IN", id: "id-ID" };
+
+export function dateStamp(date, zone, code) {
+  const lang = isLang(code) ? code : "en";
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: zone,
+      weekday: "short",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+  } catch {
+    return "";
+  }
+  const pick = (type) => (parts.find((part) => part.type === type) || {}).value || "";
+  const day = pick("day");
+  const time = `${pick("hour")}:${pick("minute")}`;
+  if (lang === "ar") {
+    const weekday = AR_WEEKDAYS[EN_WEEKDAYS.indexOf(pick("weekday"))] || pick("weekday");
+    const month = AR_MONTHS[EN_MONTHS.indexOf(pick("month"))] || pick("month");
+    return `${weekday} ${day} ${month}، ${time}`;
+  }
+  let weekday = pick("weekday");
+  let month = pick("month");
+  if (lang !== "en") {
+    try {
+      const locale = DATE_LOCALES[lang] || "en-GB";
+      weekday = new Intl.DateTimeFormat(locale, { timeZone: zone, weekday: "short" }).format(date);
+      month = new Intl.DateTimeFormat(locale, { timeZone: zone, month: "short" }).format(date);
+    } catch {
+      /* keep the English tokens rather than lose the whole line */
+    }
+  }
+  return `${weekday} ${day} ${month}, ${time}`;
+}
